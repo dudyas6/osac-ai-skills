@@ -534,7 +534,8 @@ def chart_stamp_only(repo: Path, parent: str | None, sha: str, path: str) -> boo
 
 
 YAML_BLOCK_SCALAR = re.compile(
-    rb"^([ \t]*)(?:(?:-[ \t]*)?[^#\r\n]+:[ \t]*|-[ \t]*)[|>][-+0-9]*[ \t]*(?:#.*)?$"
+    rb"^([ \t]*)(?:(?:-[ \t]*)?[^#\r\n]+:[ \t]*|-[ \t]*)"
+    rb"(?:[&!][^ \t#\r\n]+[ \t]+)*[|>][-+0-9]*[ \t]*(?:#.*)?\r?$"
 )
 
 

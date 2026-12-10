@@ -364,6 +364,40 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual([entry["sha"] for entry in final["included"]], [script])
         self.assertIn(stamp, [entry["sha"] for entry in final["excluded"]])
 
+    def test_yaml_block_scalar_anchors_tags_and_crlf_are_not_pins(self) -> None:
+        headers = {
+            "anchor": "startupScript: &script |\n",
+            "tag": "startupScript: !!str |\n",
+            "crlf": "startupScript: |\r\n",
+        }
+        base = {
+            f"osac-installer/charts/{name}/values.yaml":
+                header + ("  image: ghcr.io/osac-project/osac-aap:sha-1111111" + newline
+                          + "images:" + newline
+                          + "  ui: ghcr.io/osac-project/osac-ui:main" + newline)
+            for name, header in headers.items()
+            for newline in ("\r\n" if name == "crlf" else "\n",)
+        }
+        self.commit(base, "Base")
+        self.tag("0.4.0")
+        changed = self.commit(
+            {path: body.replace("sha-1111111", "sha-2222222") for path, body in base.items()},
+            "Change script image text",
+        )
+        self.tag("0.5.0-rc.1")
+        preview = self.audit("--mode", "preview", "--range", "0.4.0..0.5.0-rc.1")
+        self.assertEqual(preview["included"][0]["surviving_paths"], sorted(base))
+        stamp = self.commit(
+            {path: body.replace("sha-1111111", "sha-2222222")
+             .replace(":main", ":sha-3333333") for path, body in base.items()},
+            "Pin chart images",
+        )
+        self.tag("0.5.0")
+        data = self.audit()
+        self.assertEqual([entry["sha"] for entry in data["included"]], [changed])
+        self.assertEqual(data["included"][0]["surviving_paths"], sorted(base))
+        self.assertIn(stamp, [entry["sha"] for entry in data["excluded"]])
+
     def test_filter_excludes_internal_changes_and_preserves_product_changes(self) -> None:
         self.commit({
             "proto/base.proto": "base",
