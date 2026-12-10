@@ -93,7 +93,6 @@ DEPENDENCY_FILES = {
     "go.mod",
     "go.sum",
     "package-lock.json",
-    "package.json",
     "pnpm-lock.yaml",
     "poetry.lock",
     "pyproject.toml",
@@ -125,6 +124,7 @@ def git_env() -> dict[str, str]:
         and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
     env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     return env
 
 
@@ -275,7 +275,7 @@ def batched_changed_paths(repo: Path, commits: list[tuple[str, str, str | None]]
     if not commits:
         return {}
     input_bytes = b"".join(sha.encode("ascii") + b"\n" for sha, _, _ in commits)
-    output = git_bytes(repo, "diff-tree", "--stdin", "--raw", "-z", "-r", "--root",
+    output = git_bytes(repo, "diff-tree", "--stdin", "--raw", "-z", "-r", "--root", "--always",
                        "--no-renames", "--diff-merges=first-parent", input_bytes=input_bytes)
     fields = output.split(b"\0")
     paths_by_commit: dict[str, list[str]] = {}
@@ -579,7 +579,15 @@ def chart_values_stamp_only(repo: Path, parent: str | None, sha: str, path: str)
     if not before or not after or before[0] != after[0] or before[0] not in {"100644", "100755"}:
         return False
 
+    before_blob, after_blob = (read_blob(repo, entry[1]) for entry in (before, after))
+    block_scalar = re.compile(rb"(?m)^[ \t]*[^#\r\n]+:[ \t]*[|>][-+0-9]*[ \t]*(?:#.*)?$")
+    preserve_layout = bool(block_scalar.search(before_blob) or block_scalar.search(after_blob))
+
     def lines(blob: bytes) -> list[bytes]:
+        # A blank line or trailing space can change a YAML block scalar. When
+        # one is present, compare all other formatting conservatively too.
+        if preserve_layout:
+            return blob.split(b"\n")
         result = []
         for raw in blob.splitlines():
             line = raw.rstrip()
@@ -594,7 +602,7 @@ def chart_values_stamp_only(repo: Path, parent: str | None, sha: str, path: str)
             result.append(line)
         return result
 
-    old_lines, new_lines = (lines(read_blob(repo, entry[1])) for entry in (before, after))
+    old_lines, new_lines = lines(before_blob), lines(after_blob)
     scalar = re.compile(rb"^([ \t]*)([A-Za-z][A-Za-z0-9]*):[ \t]*(.*)$")
     image = re.compile(rb"(ghcr\.io/osac-project/[A-Za-z0-9_-]+):(?:latest|main|sha-[0-9a-f]{7,40})\Z")
     new_image = re.compile(rb"(ghcr\.io/osac-project/[A-Za-z0-9_-]+):sha-[0-9a-f]{7,40}\Z")
@@ -698,6 +706,37 @@ def dependency_reference(path: str) -> bool:
     )
 
 
+def package_dependency_only(repo: Path, old_ref: str, new_ref: str, path: str) -> bool:
+    """Exclude a package manifest only when its dependency fields alone differ."""
+    if path.rsplit("/", 1)[-1] != "package.json":
+        return False
+    old, new = tree_entry(repo, old_ref, path), tree_entry(repo, new_ref, path)
+    if not old or not new or old[0] != new[0] or old[0] not in {"100644", "100755"}:
+        return False
+
+    def unique_object(pairs: list[tuple[str, object]]) -> dict:
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON key")
+            value[key] = item
+        return value
+
+    try:
+        before = json.loads(read_blob(repo, old[1]), object_pairs_hook=unique_object)
+        after = json.loads(read_blob(repo, new[1]), object_pairs_hook=unique_object)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(before, dict) or not isinstance(after, dict) or before == after:
+        return False
+    dependency_fields = {
+        "dependencies", "devDependencies", "peerDependencies", "optionalDependencies",
+        "bundledDependencies", "bundleDependencies", "overrides",
+    }
+    return ({key: value for key, value in before.items() if key not in dependency_fields}
+            == {key: value for key, value in after.items() if key not in dependency_fields})
+
+
 def chart_lock_bump_only(repo: Path, old_ref: str, new_ref: str, path: str) -> bool:
     chart = path.rsplit("/", 1)[0] + "/Chart.yaml"
     if not version_fields_only(repo, old_ref, new_ref, chart, rb"version", dependency_section=True):
@@ -743,6 +782,8 @@ def filtered_endpoint_only(repo: Path, old_ref: str, new_ref: str, path: str) ->
     if not runtime_area(path):
         return False
     filename = path.rsplit("/", 1)[-1]
+    if filename == "package.json":
+        return package_dependency_only(repo, old_ref, new_ref, path)
     if stamp_reference(path) and stamp_change_only(repo, old_ref, new_ref, path):
         return True
     if filename.startswith(("Containerfile", "Dockerfile")):
@@ -867,6 +908,8 @@ def path_exclusion(repo: Path, old_ref: str, new_ref: str, parent: str | None,
                    sha: str, path: str, net_paths: set[str]) -> tuple[str | None, bool]:
     if path not in net_paths:
         return "no net change between GA tags", False
+    if parent and package_dependency_only(repo, parent, sha, path):
+        return "dependency only", False
     if stamp_change_only(repo, parent, sha, path) or stamp_change_only(repo, old_ref, sha, path):
         return "release stamp only", False
     if filtered_endpoint_only(repo, old_ref, new_ref, path):

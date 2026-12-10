@@ -4,7 +4,7 @@ description: >-
   Draft OSAC GA changes or provisional cumulative RC previews from exact local
   release tags, with optional offline or live Jira grouping for human review.
 metadata:
-  version: "2.2.0"
+  version: "2.3.0"
 ---
 
 # OSAC release change drafts
@@ -71,11 +71,15 @@ One filter applies in both modes and RC1 reconciliation: exclude **confirmed**
 CI-only, documentation-only, internal tooling, dependency-only, and release
 stamp-only edits. Paths under known CI, docs, test, tooling, and dependency
 locations provide evidence; known version fields and image pins require a
-content-level check. A commit title alone does not exclude an edit, and a broad
-file extension alone does not prove it is documentation. Mixed commits retain
+content-level check. `package.json` dependency fields are compared as JSON;
+startup scripts and other manifest edits remain review candidates. A commit
+title alone does not exclude an edit, and a broad file extension alone does
+not prove it is documentation. Mixed commits retain
 their surviving product paths. Runtime configuration and unknown component
 roots stay visible for impact review. The JSON `excluded[].reason` explains
 each omission; `included[].review` records ambiguity.
+YAML files containing block scalars keep their formatting during stamp checks,
+so a changed script value is not mistaken for pin-only churn.
 
 JSON has `audit_version`, `repository`, `github_repo`, `mode`, `provisional`, `review_status`,
 `previous`/`previous_sha`, `current`/`current_sha`, `included`, `excluded`, and
@@ -143,8 +147,11 @@ A decision record must be reviewer-authored and contain `reviewer`, `mode`,
 `decisions`. Each decision has a unique `id` equal to an emitted `group_id` or
 `entry_id`, a `kind` of `feature`, `fix`, `needs_review`, or `exclude`, and a
 reviewer-written `title` for Feature/Fix. Any identity or fingerprint mismatch,
-unknown ID, or duplicate ID fails with empty stdout. An RC1 decision therefore
-cannot carry to RC2 or GA, even if its issue, path, or commit survives.
+unknown ID, or duplicate ID fails with empty stdout. A group decision also
+needs `entry_ids` containing every entry ID in that reviewed group; changed
+Jira grouping rejects the decision even when the release audit is unchanged.
+An RC1 decision therefore cannot carry to RC2 or GA, even if its issue, path,
+or commit survives.
 
 The separate [release_report.py](scripts/release_report.py) has its own networked
 reporting path and is outside this local draft workflow.

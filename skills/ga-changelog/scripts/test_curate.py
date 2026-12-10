@@ -63,7 +63,8 @@ class CurateCliTest(unittest.TestCase):
         return {key: self.audit_data[key] for key in
                 ("mode", "previous", "previous_sha", "current", "current_sha", "audit_fingerprint") } | {
             "reviewer": "Release reviewer", "decisions": [
-                {"id": "group:OSAC-10", "kind": "feature", "title": "A reviewed feature"}
+                {"id": "group:OSAC-10", "entry_ids": [self.audit_data["included"][0]["entry_id"]],
+                 "kind": "feature", "title": "A reviewed feature"}
             ]}
 
     def test_groups_are_candidates_and_decisions_are_explicit(self) -> None:
@@ -134,6 +135,23 @@ class CurateCliTest(unittest.TestCase):
         conflict = self.run_cli(jira=jira)
         self.assertIn("conflicting Jira parent links", conflict.stdout)
 
+    def test_group_decision_rejects_changed_jira_membership(self) -> None:
+        decisions = self.decision_record()
+        changed_jira = copy.deepcopy(self.jira)
+        next(row for row in changed_jira["issues"] if row["key"] == "OSAC-2")["parent"] = "OSAC-10"
+        rejected = self.run_cli(jira=changed_jira, decisions=decisions)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertEqual(rejected.stdout, "")
+        self.assertIn("entry_ids do not match", rejected.stderr)
+        decisions["decisions"][0]["entry_ids"] = sorted(
+            entry["entry_id"] for entry in self.audit_data["included"]
+        )
+        accepted = self.run_cli(jira=changed_jira, decisions=decisions)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        group = json.loads(accepted.stdout)["groups"][0]
+        self.assertEqual(len(group["entries"]), 2)
+        self.assertEqual(group["decision"]["kind"], "feature")
+
     def test_rc1_decision_rejected_for_rc2_ga_or_changed_identity(self) -> None:
         decisions = self.decision_record()
         for target, mode, sha in (("osac/v0.5.0-rc.2", "preview", "c" * 40),
@@ -141,11 +159,13 @@ class CurateCliTest(unittest.TestCase):
                                   ("osac/v0.5.0-rc.1", "preview", "e" * 40)):
             with self.subTest(target=target, sha=sha):
                 audit = copy.deepcopy(self.audit_data)
-                audit.update(current=target, current_sha=sha, mode=mode)
+                audit.update(current=target, current_sha=sha, mode=mode,
+                             provisional=mode == "preview")
                 audit["audit_fingerprint"] = generate.audit_fingerprint(audit)
                 result = self.run_cli(audit, decisions=decisions)
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
+                self.assertIn("decision", result.stderr)
                 self.assertIn("does not match", result.stderr)
 
     def test_fingerprint_and_decision_ids_are_checked(self) -> None:

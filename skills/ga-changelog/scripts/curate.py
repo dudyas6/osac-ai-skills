@@ -312,7 +312,8 @@ def apply_decisions(audit: dict, groups: list[dict], decisions: dict) -> None:
     rows = decisions.get("decisions")
     if not isinstance(rows, list):
         raise CurateError("decisions must be a list")
-    targets = {group["group_id"]: group for group in groups}
+    group_targets = {group["group_id"]: group for group in groups}
+    targets = dict(group_targets)
     targets.update((entry["entry_id"], entry)
                    for group in groups for entry in group["entries"])
     used: set[str] = set()
@@ -323,6 +324,16 @@ def apply_decisions(audit: dict, groups: list[dict], decisions: dict) -> None:
         if target not in targets or target in used:
             raise CurateError(f"unknown or duplicate decision ID {target}")
         used.add(target)
+        if target in group_targets:
+            member_ids = row.get("entry_ids")
+            expected = sorted(entry["entry_id"] for entry in group_targets[target]["entries"])
+            if (not isinstance(member_ids, list)
+                    or any(not isinstance(value, str) for value in member_ids)
+                    or len(member_ids) != len(set(member_ids))
+                    or sorted(member_ids) != expected):
+                raise CurateError(
+                    f"decision {target} entry_ids do not match this Jira grouping"
+                )
         if row.get("kind") not in ("feature", "fix", "needs_review", "exclude"):
             raise CurateError(f"decision {target} needs a valid kind")
         if row["kind"] in ("feature", "fix") and not (

@@ -328,6 +328,23 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual(next(entry["reason"] for entry in data["excluded"]
                               if entry["sha"] == stamped), "release stamp")
 
+    def test_yaml_block_scalar_blank_line_is_not_filtered_as_stamp(self) -> None:
+        path = "osac-ui/charts/ui/values.yaml"
+        base = ("startupScript: |\n  first\n\n  second\nimages:\n"
+                "  ui: ghcr.io/osac-project/osac-ui:main\n")
+        self.commit({path: base}, "Base")
+        self.tag("0.4.0")
+        pin = self.commit({path: base.replace(":main", ":sha-aaaaaaa")}, "Stamp image")
+        self.tag("0.5.0-rc.1")
+        self.assertEqual(self.audit("--mode", "preview", "--range", "0.4.0..0.5.0-rc.1")
+                         ["included"], [])
+        runtime = self.commit({path: base.replace("first\n\n  second", "first\n  second")
+                               .replace(":main", ":sha-bbbbbbb")}, "Change startup script")
+        self.tag("0.5.0")
+        final = self.audit()
+        self.assertEqual([entry["sha"] for entry in final["included"]], [runtime])
+        self.assertIn(pin, [entry["sha"] for entry in final["excluded"]])
+
     def test_filter_excludes_internal_changes_and_preserves_product_changes(self) -> None:
         self.commit({
             "proto/base.proto": "base",
@@ -379,6 +396,28 @@ class ChangelogCliTest(unittest.TestCase):
             ["dependency bump", "dependency bump"],
         )
         self.assertEqual(data["included"][3]["title"], "Configdrive user data")
+
+    def test_package_manifest_keeps_runtime_edits_and_excludes_dependency_only(self) -> None:
+        path = "osac-ui/package.json"
+        self.commit({path: '{"scripts":{"start":"old"},"dependencies":{"lib":"1"}}'}, "Base")
+        self.tag("0.4.0")
+        dependency = self.commit(
+            {path: '{"scripts":{"start":"old"},"dependencies":{"lib":"2"}}'},
+            "Update dependency (#1)",
+        )
+        self.tag("0.5.0-rc.1")
+        preview = self.audit("--mode", "preview", "--range", "0.4.0..0.5.0-rc.1")
+        self.assertEqual(preview["included"], [])
+        runtime = self.commit(
+            {path: '{"scripts":{"start":"new"},"dependencies":{"lib":"3"}}'},
+            "Change startup and dependency (#2)",
+        )
+        self.tag("0.5.0")
+        final = self.audit()
+        self.assertEqual([entry["sha"] for entry in final["included"]], [runtime])
+        self.assertEqual(final["included"][0]["surviving_paths"], [path])
+        self.assertEqual(next(entry["reason"] for entry in final["excluded"]
+                              if entry["sha"] == dependency), "dependency only")
 
     def test_runtime_txt_and_unknown_roots_stay_visible_for_review(self) -> None:
         self.commit({"proto/base.proto": "base\n"}, "Base")
@@ -618,6 +657,28 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertTrue(empty["provisional"])
         self.assertIn("Provisional", self.run_cli("--mode", "preview",
                           "--range", "0.5.0..0.5.1-rc.1").stdout)
+
+    def test_empty_first_parent_commit_does_not_abort_valid_range(self) -> None:
+        self.commit({"proto/base.proto": "base\n"}, "Base")
+        self.tag("0.4.0")
+        self.git("commit", "--allow-empty", "-m", "Empty release commit")
+        empty = self.git("rev-parse", "HEAD")
+        change = self.commit({"proto/new.proto": "new\n"}, "New API (#9)")
+        self.tag("0.5.0")
+        data = self.audit()
+        self.assertEqual([entry["sha"] for entry in data["included"]], [change])
+        self.assertEqual([entry["sha"] for entry in data["excluded"]], [empty])
+
+    def test_git_replace_refs_do_not_change_pinned_release_trees(self) -> None:
+        self.commit({"proto/base.proto": "base\n"}, "Base")
+        baseline = self.git("rev-parse", "HEAD")
+        self.tag("0.4.0")
+        change = self.commit({"proto/new.proto": "new\n"}, "New API (#9)")
+        self.tag("0.5.0")
+        self.git("update-ref", f"refs/replace/{change}", baseline)
+        data = self.audit()
+        self.assertEqual([entry["sha"] for entry in data["included"]], [change])
+        self.assertEqual(data["current_sha"], change)
 
     def test_invalid_release_pairs_fail_without_stdout(self) -> None:
         self.commit({"proto/base.proto": "base\n"}, "Base")
