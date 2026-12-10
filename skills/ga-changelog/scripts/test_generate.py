@@ -345,6 +345,25 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual([entry["sha"] for entry in final["included"]], [runtime])
         self.assertIn(pin, [entry["sha"] for entry in final["excluded"]])
 
+    def test_yaml_block_scalar_image_text_is_not_a_release_pin(self) -> None:
+        path = "osac-installer/charts/osac/values.yaml"
+        base = ("startupScript: |\n"
+                "  image: ghcr.io/osac-project/osac-aap:sha-1111111\n"
+                "images:\n  ui: ghcr.io/osac-project/osac-ui:main\n")
+        self.commit({path: base}, "Base")
+        self.tag("0.4.0")
+        script = self.commit({path: base.replace("sha-1111111", "sha-2222222")},
+                             "Change startup script image text")
+        self.tag("0.5.0-rc.1")
+        preview = self.audit("--mode", "preview", "--range", "0.4.0..0.5.0-rc.1")
+        self.assertEqual([entry["sha"] for entry in preview["included"]], [script])
+        stamp = self.commit({path: base.replace("sha-1111111", "sha-2222222")
+                             .replace(":main", ":sha-3333333")}, "Pin chart image")
+        self.tag("0.5.0")
+        final = self.audit()
+        self.assertEqual([entry["sha"] for entry in final["included"]], [script])
+        self.assertIn(stamp, [entry["sha"] for entry in final["excluded"]])
+
     def test_filter_excludes_internal_changes_and_preserves_product_changes(self) -> None:
         self.commit({
             "proto/base.proto": "base",
@@ -418,6 +437,19 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual(final["included"][0]["surviving_paths"], [path])
         self.assertEqual(next(entry["reason"] for entry in final["excluded"]
                               if entry["sha"] == dependency), "dependency only")
+
+    def test_package_manifest_preserves_boolean_to_number_change(self) -> None:
+        path = "osac-ui/package.json"
+        self.commit({path: '{"config":{"enabled":true},"dependencies":{"lib":"1"}}'}, "Base")
+        self.tag("0.4.0")
+        runtime = self.commit(
+            {path: '{"config":{"enabled":1},"dependencies":{"lib":"2"}}'},
+            "Change runtime configuration and dependency",
+        )
+        self.tag("0.5.0")
+        data = self.audit()
+        self.assertEqual([entry["sha"] for entry in data["included"]], [runtime])
+        self.assertEqual(data["included"][0]["surviving_paths"], [path])
 
     def test_runtime_txt_and_unknown_roots_stay_visible_for_review(self) -> None:
         self.commit({"proto/base.proto": "base\n"}, "Base")

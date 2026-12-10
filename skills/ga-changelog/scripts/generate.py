@@ -533,6 +533,29 @@ def chart_stamp_only(repo: Path, parent: str | None, sha: str, path: str) -> boo
     )
 
 
+YAML_BLOCK_SCALAR = re.compile(
+    rb"^([ \t]*)(?:(?:-[ \t]*)?[^#\r\n]+:[ \t]*|-[ \t]*)[|>][-+0-9]*[ \t]*(?:#.*)?$"
+)
+
+
+def yaml_block_scalar_content(lines: list[bytes]) -> tuple[bool, set[int]]:
+    """Find lines whose YAML value is literal or folded block content."""
+    header_indent: int | None = None
+    found = False
+    content: set[int] = set()
+    for index, line in enumerate(lines):
+        indent = len(line) - len(line.lstrip(b" \t"))
+        if header_indent is not None:
+            if not line.strip() or indent > header_indent:
+                content.add(index)
+                continue
+            header_indent = None
+        if match := YAML_BLOCK_SCALAR.match(line):
+            found = True
+            header_indent = len(match[1])
+    return found, content
+
+
 def image_pin_only(repo: Path, parent: str | None, sha: str, path: str) -> bool:
     if not parent:
         return False
@@ -540,6 +563,8 @@ def image_pin_only(repo: Path, parent: str | None, sha: str, path: str) -> bool:
     if not before or not after or before[0] != after[0] or before[0] not in {"100644", "100755"}:
         return False
     old_lines, new_lines = read_blob(repo, before[1]).splitlines(), read_blob(repo, after[1]).splitlines()
+    _, old_content = yaml_block_scalar_content(old_lines)
+    _, new_content = yaml_block_scalar_content(new_lines)
     field = re.compile(rb"^([ \t]*)(tag|image|eeImage|ui|projectGitBranch)(:[ \t]*)(.*)$")
     image_sha = re.compile(rb"sha-[0-9a-f]{7,40}")
 
@@ -565,7 +590,8 @@ def image_pin_only(repo: Path, parent: str | None, sha: str, path: str) -> bool:
         changed = True
         if j - i != l - k or i == j:
             return False
-        if not all(pin_change(old_lines[old_index], new_lines[new_index])
+        if not all(old_index not in old_content and new_index not in new_content
+                   and pin_change(old_lines[old_index], new_lines[new_index])
                    for old_index, new_index in zip(range(i, j), range(k, l))):
             return False
     return changed
@@ -580,8 +606,9 @@ def chart_values_stamp_only(repo: Path, parent: str | None, sha: str, path: str)
         return False
 
     before_blob, after_blob = (read_blob(repo, entry[1]) for entry in (before, after))
-    block_scalar = re.compile(rb"(?m)^[ \t]*[^#\r\n]+:[ \t]*[|>][-+0-9]*[ \t]*(?:#.*)?$")
-    preserve_layout = bool(block_scalar.search(before_blob) or block_scalar.search(after_blob))
+    old_has_block, _ = yaml_block_scalar_content(before_blob.splitlines())
+    new_has_block, _ = yaml_block_scalar_content(after_blob.splitlines())
+    preserve_layout = old_has_block or new_has_block
 
     def lines(blob: bytes) -> list[bytes]:
         # A blank line or trailing space can change a YAML block scalar. When
@@ -603,6 +630,8 @@ def chart_values_stamp_only(repo: Path, parent: str | None, sha: str, path: str)
         return result
 
     old_lines, new_lines = lines(before_blob), lines(after_blob)
+    _, old_content = yaml_block_scalar_content(old_lines)
+    _, new_content = yaml_block_scalar_content(new_lines)
     scalar = re.compile(rb"^([ \t]*)([A-Za-z][A-Za-z0-9]*):[ \t]*(.*)$")
     image = re.compile(rb"(ghcr\.io/osac-project/[A-Za-z0-9_-]+):(?:latest|main|sha-[0-9a-f]{7,40})\Z")
     new_image = re.compile(rb"(ghcr\.io/osac-project/[A-Za-z0-9_-]+):sha-[0-9a-f]{7,40}\Z")
@@ -620,6 +649,8 @@ def chart_values_stamp_only(repo: Path, parent: str | None, sha: str, path: str)
         return False
 
     def pin_change(old: bytes, new: bytes, old_index: int, new_index: int) -> bool:
+        if old_index in old_content or new_index in new_content:
+            return False
         previous, current = scalar.match(old), scalar.match(new)
         if not previous or not current or previous.group(1, 2) != current.group(1, 2):
             return False
@@ -727,14 +758,19 @@ def package_dependency_only(repo: Path, old_ref: str, new_ref: str, path: str) -
         after = json.loads(read_blob(repo, new[1]), object_pairs_hook=unique_object)
     except (UnicodeDecodeError, ValueError):
         return False
-    if not isinstance(before, dict) or not isinstance(after, dict) or before == after:
+    if not isinstance(before, dict) or not isinstance(after, dict):
         return False
     dependency_fields = {
         "dependencies", "devDependencies", "peerDependencies", "optionalDependencies",
         "bundledDependencies", "bundleDependencies", "overrides",
     }
-    return ({key: value for key, value in before.items() if key not in dependency_fields}
-            == {key: value for key, value in after.items() if key not in dependency_fields})
+    def canonical(value: dict) -> str:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    def non_dependencies(value: dict) -> str:
+        return canonical({key: item for key, item in value.items() if key not in dependency_fields})
+
+    return canonical(before) != canonical(after) and non_dependencies(before) == non_dependencies(after)
 
 
 def chart_lock_bump_only(repo: Path, old_ref: str, new_ref: str, path: str) -> bool:
