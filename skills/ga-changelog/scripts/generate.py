@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import difflib
 import fnmatch
 import hashlib
@@ -17,13 +18,19 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+try:
+    import tomllib
+except ImportError:  # Older Python must conservatively retain pyproject edits.
+    tomllib = None
+
 
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 RC_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*\Z")
 RC1_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.1\Z")
 PR_RE = re.compile(r"\s*\(#([0-9]+)\)\s*\Z")
-ISSUE_PREFIX_RE = re.compile(r"\A(?:OSAC-[0-9]+(?:,\s*OSAC-[0-9]+)*):\s*", re.I)
-ISSUE_KEY_RE = re.compile(r"\bOSAC-[0-9]+\b", re.I)
+ISSUE_PREFIX_RE = re.compile(r"\A(?:OSAC-[1-9][0-9]*(?:,\s*OSAC-[1-9][0-9]*)*):\s*", re.I)
+ISSUE_KEY_RE = re.compile(r"\bOSAC-[1-9][0-9]*\b", re.I)
+GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 NO_ISSUE_PREFIX_RE = re.compile(r"\ANO-ISSUE:\s*", re.I)
 
 AREA_NAMES = {
@@ -95,7 +102,6 @@ DEPENDENCY_FILES = {
     "package-lock.json",
     "pnpm-lock.yaml",
     "poetry.lock",
-    "pyproject.toml",
     "requirements.yml",
     "requirements.yaml",
     "galaxy.yml",
@@ -117,7 +123,7 @@ class ChangelogError(Exception):
     """A user-actionable changelog generation error."""
 
 
-def git_env() -> dict[str, str]:
+def git_env(*, allow_network: bool = False) -> dict[str, str]:
     env = {
         key: value for key, value in os.environ.items()
         if key not in GIT_REPO_ENV_VARS
@@ -125,6 +131,11 @@ def git_env() -> dict[str, str]:
     }
     env["GIT_NO_LAZY_FETCH"] = "1"
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env.pop("GIT_ALLOW_PROTOCOL", None)
+    if not allow_network:
+        # Older Git may ignore GIT_NO_LAZY_FETCH; this blocks transport even
+        # if a missing promisor object starts a fetch subprocess.
+        env["GIT_ALLOW_PROTOCOL"] = ""
     return env
 
 
@@ -327,6 +338,19 @@ def internal_path(path: str, parts: list[str]) -> bool:
     )
 
 
+def validate_github_repo(value: object) -> str:
+    if not isinstance(value, str) or not GITHUB_REPO_RE.fullmatch(value):
+        raise ChangelogError(
+            "--github-repo must be a GitHub owner/repository, such as osac-project/osac"
+        )
+    owner, repository = value.split("/", 1)
+    if owner in {".", ".."} or repository in {".", ".."}:
+        raise ChangelogError(
+            "--github-repo must be a GitHub owner/repository, such as osac-project/osac"
+        )
+    return value
+
+
 def runtime_area(path: str) -> str | None:
     parts = path.split("/")
     if len(parts) < 2 or parts[0] not in AREA_NAMES:
@@ -419,7 +443,9 @@ def version_fields_only(repo: Path, parent: str | None, sha: str, path: str,
             if indent >= level:
                 continue
             match = re.match(rb"(?:-[ \t]*)?([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$", stripped)
-            if not match or match[2].startswith((b"|", b">")):
+            if (not match or re.search(
+                    rb"(?:^|\s)[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:\s*(?:#.*)?)?$",
+                    match[2])):
                 return None  # Unknown YAML structure or block scalar content.
             result.append(match[1])
             level = indent
@@ -479,6 +505,16 @@ def container_version_only(repo: Path, parent: str | None, sha: str, path: str,
         return bool(old_arg and new_arg and old_arg.group(1, 3) == new_arg.group(1, 3)
                     and old_arg.group(2) != new_arg.group(2))
 
+    def is_continuation(lines: list[bytes], index: int) -> bool:
+        previous = index - 1
+        while previous >= 0:
+            line = lines[previous].strip()
+            if not line or line.startswith(b"#"):
+                previous -= 1
+                continue
+            return lines[previous].rstrip().endswith(b"\\")
+        return False
+
     changed = False
     for kind, i, j, k, l in difflib.SequenceMatcher(a=old_lines, b=new_lines).get_opcodes():
         if kind == "equal":
@@ -487,8 +523,8 @@ def container_version_only(repo: Path, parent: str | None, sha: str, path: str,
         if j - i != l - k or i == j:
             return False
         for old_index, new_index in zip(range(i, j), range(k, l)):
-            if ((old_index and old_lines[old_index - 1].rstrip().endswith(b"\\"))
-                    or (new_index and new_lines[new_index - 1].rstrip().endswith(b"\\"))):
+            if (is_continuation(old_lines, old_index)
+                    or is_continuation(new_lines, new_index)):
                 return False
             old_line, new_line = old_lines[old_index], new_lines[new_index]
             if not (image_version_bump(old_line, new_line)
@@ -720,6 +756,9 @@ def classify(repo: Path, sha: str, parent: str | None, subject: str,
             ) and all(
                 parent is not None and chart_lock_bump_only(repo, parent, sha, path)
                 for path, _ in runtime_paths if path.rsplit("/", 1)[-1] == "Chart.lock"
+            ) and all(
+                parent is not None and pyproject_dependency_only(repo, parent, sha, path)
+                for path, _ in runtime_paths if path.rsplit("/", 1)[-1] == "pyproject.toml"
             )):
         return [], "dependency bump"
     if paths and all(stamp_change_only(repo, parent, sha, path) for path in paths):
@@ -734,8 +773,59 @@ def dependency_reference(path: str) -> bool:
     filename = path.rsplit("/", 1)[-1]
     return (
         filename.startswith(("Containerfile", "Dockerfile"))
-        or filename in {"Chart.yaml", "Chart.lock"}
+        or filename in {"Chart.yaml", "Chart.lock", "pyproject.toml"}
     )
+
+
+def pyproject_dependency_only(repo: Path, old_ref: str, new_ref: str, path: str) -> bool:
+    """Exclude pyproject.toml only when parsed dependency fields alone differ."""
+    if tomllib is None:
+        return False
+    old, new = tree_entry(repo, old_ref, path), tree_entry(repo, new_ref, path)
+    if not old or not new or old[0] != new[0] or old[0] not in {"100644", "100755"}:
+        return False
+    try:
+        before = tomllib.loads(read_blob(repo, old[1]).decode("utf-8"))
+        after = tomllib.loads(read_blob(repo, new[1]).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if before == after:
+        return False
+
+    def without_dependencies(document: dict) -> dict:
+        result = copy.deepcopy(document)
+        for table_path, key in (
+            (("project",), "dependencies"),
+            (("project",), "optional-dependencies"),
+            (("build-system",), "requires"),
+            (("tool", "poetry"), "dependencies"),
+            (("tool", "poetry"), "dev-dependencies"),
+        ):
+            table = result
+            for part in table_path:
+                table = table.get(part, {}) if isinstance(table, dict) else {}
+            if isinstance(table, dict):
+                table.pop(key, None)
+        result.pop("dependency-groups", None)
+        tool = result.get("tool", {})
+        poetry = tool.get("poetry", {}) if isinstance(tool, dict) else {}
+        groups = poetry.get("group", {}) if isinstance(poetry, dict) else {}
+        if isinstance(groups, dict):
+            for settings in groups.values():
+                if isinstance(settings, dict):
+                    settings.pop("dependencies", None)
+
+        def prune_empty(value: dict) -> None:
+            for key, item in list(value.items()):
+                if isinstance(item, dict):
+                    prune_empty(item)
+                    if not item:
+                        del value[key]
+
+        prune_empty(result)
+        return result
+
+    return without_dependencies(before) == without_dependencies(after)
 
 
 def package_dependency_only(repo: Path, old_ref: str, new_ref: str, path: str) -> bool:
@@ -821,6 +911,8 @@ def filtered_endpoint_only(repo: Path, old_ref: str, new_ref: str, path: str) ->
     filename = path.rsplit("/", 1)[-1]
     if filename == "package.json":
         return package_dependency_only(repo, old_ref, new_ref, path)
+    if filename == "pyproject.toml":
+        return pyproject_dependency_only(repo, old_ref, new_ref, path)
     if stamp_reference(path) and stamp_change_only(repo, old_ref, new_ref, path):
         return True
     if filename.startswith(("Containerfile", "Dockerfile")):
@@ -894,15 +986,55 @@ def replacement_was_reverted(base: bytes, changed: bytes, target: bytes) -> bool
                    if op[0] != "equal"]
     if not differences:
         return False
+    alignment = difflib.SequenceMatcher(a=old, b=result, autojunk=False).get_matching_blocks()
     for kind, i, j, k, l in differences:
         if kind == "insert" or i == j:
             return False
         original = old[i:j]
-        replacement = new[k:l]
-        if (not original or result.count(original[0]) != 1
-                or result[result.index(original[0]):result.index(original[0]) + len(original)] != original):
+        direct = []
+        for base_start, target_start, size in alignment:
+            base_end = base_start + size
+            if base_start <= i and j <= base_end:
+                location = target_start + i - base_start
+                if i > base_start or j < base_end or location == i:
+                    direct.append(location)
+        left = [(base_start + size, target_start + size)
+                for base_start, target_start, size in alignment
+                if size and base_start + size <= i]
+        right = [(base_start, target_start)
+                 for base_start, target_start, size in alignment
+                 if size and base_start >= j]
+        left_anchor = None
+        if left:
+            nearest = max(base_end for base_end, _ in left)
+            targets = {target_end for base_end, target_end in left if base_end == nearest}
+            if len(targets) != 1:
+                return False
+            left_anchor = next(iter(targets))
+        right_anchor = None
+        if right:
+            nearest = min(base_start for base_start, _ in right)
+            targets = {target_start for base_start, target_start in right
+                       if base_start == nearest}
+            if len(targets) != 1:
+                return False
+            right_anchor = next(iter(targets))
+        if left_anchor is not None and right_anchor is not None and left_anchor != right_anchor - len(original):
             return False
-        if replacement and any(line in result for line in replacement):
+        anchored_location = (left_anchor if left_anchor is not None
+                             else right_anchor - len(original) if right_anchor is not None
+                             else None)
+        if len(set(direct)) > 1:
+            return False
+        if direct:
+            location = direct[0]
+            if location != i and (anchored_location is None or location != anchored_location):
+                return False
+        elif anchored_location is not None:
+            location = anchored_location
+        else:
+            return False
+        if location < 0 or result[location:location + len(original)] != original:
             return False
     return True
 
@@ -983,7 +1115,8 @@ def path_exclusion(repo: Path, old_ref: str, new_ref: str, parent: str | None,
 
 def display_title(subject: str) -> tuple[str, int | None]:
     match = PR_RE.search(subject)
-    pr = int(match.group(1)) if match else None
+    number = int(match.group(1)) if match else 0
+    pr = number if number > 0 else None
     title = PR_RE.sub("", subject)
     title = strip_issue_prefix(title)
     return title, pr
@@ -1126,6 +1259,7 @@ def markdown(
     previous: str, current: str, prefix: str, included: list[dict], github_repo: str,
     mode: str = "final", reconciliation: dict | None = None,
 ) -> str:
+    validate_github_repo(github_repo)
     old_version = previous[len(prefix) :]
     new_version = current[len(prefix) :]
     heading = (f"Provisional OSAC {new_version} change review draft" if mode == "preview"
@@ -1157,7 +1291,7 @@ def markdown(
         lines.extend(["No user-facing changes matched the documented filter.", ""])
     if reconciliation is not None:
         lines.extend(["## RC1 reconciliation", "",
-                      "Compare these net product paths with the RC1 preview; paths do not establish feature identity.", ""])
+                      "This internal RC1 snapshot uses the GA draft's pinned baseline. A standalone RC1 preview uses the greatest eligible local GA, which may be newer; paths do not establish feature identity.", ""])
         for label, key in (("Added since RC1", "added_paths"),
                            ("Changed since RC1", "changed_paths"),
                            ("Removed since RC1", "removed_paths")):
@@ -1172,6 +1306,8 @@ def markdown(
 
 def audit_fingerprint(audit: dict) -> str:
     """Bind review decisions to the complete, deterministic local audit."""
+    if "github_repo" in audit:
+        validate_github_repo(audit["github_repo"])
     payload = {key: value for key, value in audit.items() if key != "audit_fingerprint"}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -1205,6 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--format", choices=("markdown", "json"), default="markdown")
     args = parser.parse_args(argv)
     try:
+        validate_github_repo(args.github_repo)
         prefix = "osac/v"
         repo = args.repo.resolve()
         if not repo.is_dir():

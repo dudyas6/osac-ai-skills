@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from base64 import b64encode
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -20,6 +21,7 @@ import generate
 
 
 SCRIPT = Path(__file__).with_name("curate.py")
+TEST_JIRA_API_TOKEN = "synthetic-token"
 
 
 class CurateCliTest(unittest.TestCase):
@@ -53,8 +55,10 @@ class CurateCliTest(unittest.TestCase):
 
     def run_cli(self, audit: dict | None = None, jira: dict | None = None,
                 decisions: dict | None = None) -> subprocess.CompletedProcess[str]:
-        command = [sys.executable, str(SCRIPT), "--audit", str(self.write("audit.json", audit or self.audit_data)),
-                   "--jira", str(self.write("jira.json", jira or self.jira))]
+        audit_data = self.audit_data if audit is None else audit
+        jira_data = self.jira if jira is None else jira
+        command = [sys.executable, str(SCRIPT), "--audit", str(self.write("audit.json", audit_data)),
+                   "--jira", str(self.write("jira.json", jira_data))]
         if decisions is not None:
             command.extend(("--decisions", str(self.write("decisions.json", decisions))))
         return subprocess.run(command, text=True, capture_output=True, check=False)
@@ -125,6 +129,40 @@ class CurateCliTest(unittest.TestCase):
         jira["issues"] = [row for row in jira["issues"] if row["key"] != "OSAC-4"]
         missing = self.run_cli(audit, jira)
         self.assertIn("missing Jira issue", missing.stdout)
+
+    def test_conflicting_feature_links_are_not_grouped(self) -> None:
+        jira = copy.deepcopy(self.jira)
+        feature = next(row for row in jira["issues"] if row["key"] == "OSAC-10")
+        feature.update(feature="OSAC-2", feature_key="OSAC-1")
+        result = self.run_cli(jira=jira)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        groups = json.loads(result.stdout)["groups"]
+        review = next(group for group in groups
+                      if group["group_id"] == "needs-review:" + self.audit_data["included"][0]["entry_id"])
+        self.assertEqual(review["label"], "Needs review")
+        self.assertIn("conflicting Feature links for OSAC-10", review["reason"])
+
+    def test_explicit_empty_fixtures_are_not_replaced_with_defaults(self) -> None:
+        empty_audit = self.run_cli(audit={})
+        self.assertEqual(empty_audit.returncode, 2)
+        self.assertEqual(empty_audit.stdout, "")
+        self.assertIn("audit is missing", empty_audit.stderr)
+        empty_jira = self.run_cli(jira={})
+        self.assertEqual(empty_jira.returncode, 2)
+        self.assertEqual(empty_jira.stdout, "")
+        self.assertIn("Jira snapshot needs", empty_jira.stderr)
+
+    def test_unlinked_entry_is_kept_in_needs_review(self) -> None:
+        audit = copy.deepcopy(self.audit_data)
+        audit["included"][0]["issue_keys"] = []
+        audit["audit_fingerprint"] = generate.audit_fingerprint(audit)
+        result = self.run_cli(audit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        groups = json.loads(result.stdout)["groups"]
+        review = next(group for group in groups
+                      if group["group_id"] == "needs-review:" + audit["included"][0]["entry_id"])
+        self.assertEqual(review["label"], "Needs review")
+        self.assertIn("no Jira link", review["reason"])
 
     def test_task_without_feature_and_conflicting_parent_links_need_review(self) -> None:
         jira = copy.deepcopy(self.jira)
@@ -201,13 +239,15 @@ class CurateCliTest(unittest.TestCase):
             self.assertIn("fields=summary%2Cissuetype%2Cstatus%2CfixVersions%2Cparent",
                           request.full_url)
             self.assertEqual(request.get_header("Authorization"),
-                             "Basic dGVzdEBleGFtcGxlLmludmFsaWQ6c3ludGhldGljLXRva2Vu")
+                             "Basic " + b64encode(
+                                 f"test@example.invalid:{TEST_JIRA_API_TOKEN}".encode()
+                             ).decode())
             return io.BytesIO(json.dumps(payloads[key]).encode())
 
         out, err = io.StringIO(), io.StringIO()
         audit_path = self.write("audit.json", self.audit_data)
         with patch.dict(os.environ, {"JIRA_EMAIL": "test@example.invalid",
-                                  "JIRA_API_TOKEN": "synthetic-token"}), \
+                                  "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN}), \
                 patch.object(curate, "open_jira", side_effect=fake_open), \
                 redirect_stdout(out), redirect_stderr(err):
             result = curate.main(["--audit", str(audit_path), "--jira-live"])
@@ -230,7 +270,7 @@ class CurateCliTest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, {"JIRA_EMAIL": "test@example.invalid",
-                                  "JIRA_API_TOKEN": "synthetic-token"}), \
+                                  "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN}), \
                 patch.object(curate, "open_jira", side_effect=missing), \
                 redirect_stdout(out), redirect_stderr(err):
             result = curate.main(["--audit", str(self.write("audit.json", audit)), "--jira-live"])
@@ -245,7 +285,7 @@ class CurateCliTest(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, {"JIRA_EMAIL": "test@example.invalid",
-                                  "JIRA_API_TOKEN": "synthetic-token"}), \
+                                  "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN}), \
                 patch.object(curate, "open_jira", side_effect=forbidden), \
                 redirect_stdout(out), redirect_stderr(err):
             result = curate.main(["--audit", str(self.write("audit.json", self.audit_data)),
@@ -253,7 +293,7 @@ class CurateCliTest(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertEqual(out.getvalue(), "")
         self.assertIn("permission failed", err.getvalue())
-        self.assertNotIn("synthetic-token", err.getvalue())
+        self.assertNotIn(TEST_JIRA_API_TOKEN, err.getvalue())
 
     def test_live_jira_requires_credentials_and_excludes_offline_flag(self) -> None:
         out, err = io.StringIO(), io.StringIO()

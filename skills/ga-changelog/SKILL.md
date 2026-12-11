@@ -4,7 +4,7 @@ description: >-
   Draft OSAC GA changes or provisional cumulative RC previews from exact local
   release tags, with optional offline or live Jira grouping for human review.
 metadata:
-  version: "2.4.0"
+  version: "2.4.1"
 ---
 
 # OSAC release change drafts
@@ -23,9 +23,10 @@ python3 skills/ga-changelog/scripts/generate.py --repo /path/to/osac --mode fina
 python3 skills/ga-changelog/scripts/generate.py --repo /path/to/osac \
   --mode final --range osac/v0.4.0..osac/v0.4.1
 
-# RC2+ is a provisional cumulative preview from the nearest previous GA.
+# RC2+ is provisional and cumulative from the greatest eligible GA below its version core.
+# Use 0.4.0 instead if the local tag set has no 0.4.1 GA.
 python3 skills/ga-changelog/scripts/generate.py --repo /path/to/osac \
-  --mode preview --range osac/v0.4.0..osac/v0.5.0-rc.2
+  --mode preview --range osac/v0.4.1..osac/v0.5.0-rc.2
 
 # Optional same-version RC1 reconciliation inside a GA final draft.
 python3 skills/ga-changelog/scripts/generate.py --repo /path/to/osac \
@@ -93,7 +94,11 @@ audit without the `audit_fingerprint` field. A preview sets `provisional: true`
 and says so in Markdown, including when there are zero included entries. A GA
 report is a **review draft**, not approved notes or proof of package contents.
 
-With `--rc1`, `reconciliation` contains `added_paths` (GA only),
+With `--rc1`, the internal RC1 and GA snapshots both use the final draft's
+explicit pinned baseline, including for a historical backfill. This baseline
+can be older than the one selected by a standalone RC1 preview; for example,
+an RC1 preview requires 0.4.1 when that GA exists, while a backfill can
+intentionally reconcile from 0.4.0. `reconciliation` contains `added_paths` (GA only),
 `removed_paths` (RC1 only), and `changed_paths` (both, with substantive endpoint
 differences). Both snapshots use the same pinned previous GA and filter.
 Confirmed stamp-only changes on a surviving path do not count as changed

@@ -68,6 +68,8 @@ class ReportError(Exception):
 
 
 def compile_codeowners_glob(pattern: str) -> re.Pattern[str]:
+    if any(len(re.findall(r"\*\*|\*|\?", segment)) > 8 for segment in pattern.split("/")):
+        raise ReportError("CODEOWNERS pattern has too many wildcards in one path segment")
     parts: list[str] = []
     index = 0
     while index < len(pattern):
@@ -107,7 +109,8 @@ def parse_codeowners(contents: str) -> list[tuple[str, tuple[str, ...], str, re.
         elif pattern.endswith("/"):
             kind = "directory"
             normalized = normalized.rstrip("/")
-            matcher = compile_codeowners_glob(normalized)
+            matcher_pattern = normalized if pattern.startswith("/") else f"**/{normalized}"
+            matcher = compile_codeowners_glob(matcher_pattern)
         elif "/" not in normalized:
             kind, matcher = "basename", compile_codeowners_glob(normalized)
         else:
@@ -233,6 +236,10 @@ def jira_issue_map(snapshot: dict[str, Any]) -> dict[str, dict[str, Any]]:
         fields = issue.get("fields", {})
         if not isinstance(fields, dict):
             raise ReportError(f"Jira issue {key} has invalid fields")
+        if "issuetype" in fields:
+            issue_type = fields["issuetype"]
+            if not isinstance(issue_type, dict) or not isinstance(issue_type.get("name"), str):
+                raise ReportError(f"Jira issue {key} has invalid issue type")
         fix_versions = fields.get("fixVersions", [])
         if (not isinstance(fix_versions, list)
                 or any(not isinstance(version, dict)
@@ -447,7 +454,8 @@ def clone_release_repository(github_repo: str, destination: Path,
     command.extend([f"https://github.com/{github_repo}.git", str(destination)])
     try:
         result = subprocess.run(
-            command, text=True, capture_output=True, check=False, env=generate.git_env(),
+            command, text=True, capture_output=True, check=False,
+            env=generate.git_env(allow_network=True),
         )
     except OSError as exc:
         raise ReportError(f"cannot clone the GitHub release repository: {exc}") from exc
@@ -460,7 +468,7 @@ def clone_release_repository(github_repo: str, destination: Path,
 def release_asset(repo: str, tag: str, side: str) -> tuple[bytes, str, bool]:
     try:
         view = subprocess.run(
-            ["gh", "release", "view", tag, "--repo", repo, "--json", "assets,isImmutable"],
+            ["gh", "release", "view", tag, "--repo", repo, "--json", "assets,isImmutable,isDraft"],
             text=True, capture_output=True, check=False,
         )
     except OSError as exc:
@@ -477,6 +485,11 @@ def release_asset(repo: str, tag: str, side: str) -> tuple[bytes, str, bool]:
     immutable = response.get("isImmutable") if isinstance(response, dict) else None
     if not isinstance(immutable, bool):
         raise ReportError(f"gh release view returned no isImmutable value for {tag}")
+    draft = response.get("isDraft") if isinstance(response, dict) else None
+    if not isinstance(draft, bool):
+        raise ReportError(f"gh release view returned no isDraft value for {tag}")
+    if draft:
+        raise ReportError(f"GitHub release {tag} is a draft, not published inventory evidence")
     asset = next((item for item in assets
                   if isinstance(item, dict) and item.get("name") == ASSET_NAME), None)
     if asset is None:
@@ -612,7 +625,7 @@ def fetch_jira_issue(key: str, email: str, api_token: str) -> dict[str, Any] | N
 def load_jira_snapshot(path: Path | None, rows: list[dict[str, Any]]) -> tuple[dict[str, Any], str]:
     if path is not None:
         try:
-            snapshot = json.loads(path.read_text())
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise ReportError(f"invalid Jira snapshot: cannot read {path}: {exc}") from exc
         if not isinstance(snapshot, dict):
@@ -670,7 +683,7 @@ def tag_message(repo: Path, tag: str, pinned_object_sha: str | None = None) -> t
 
 def tag_shas(repo: Path, tag: str) -> tuple[str, str]:
     object_sha = git(repo, "rev-parse", f"refs/tags/{tag}")
-    commit_sha = git(repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
+    commit_sha = git(repo, "rev-parse", "--verify", f"{object_sha}^{{commit}}")
     return object_sha, commit_sha
 
 
@@ -796,6 +809,7 @@ def component_tag(chart: str, version: str) -> str:
 
 def verify_component_binding(repo: Path, chart: str, baseline_version: str,
                              target_version: str, source_sha: str,
+                             component_paths: list[str],
                              baseline_umbrella_sha: str, target_umbrella_sha: str
                              ) -> tuple[dict[str, str] | None, str | None]:
     if baseline_version == target_version:
@@ -817,6 +831,21 @@ def verify_component_binding(repo: Path, chart: str, baseline_version: str,
         if not has_ancestor(repo, source_sha, target_sha):
             return None, f"target component tag {target_tag} does not contain source commit {source_sha}"
         return None, f"baseline component tag {base_tag} already contains source commit {source_sha}"
+    if not component_paths:
+        return None, f"source audit has no package paths for component {chart}"
+    try:
+        surviving_paths = [
+            path for path in component_paths
+            if generate.tree_entry(repo, base_sha, path)
+            != generate.tree_entry(repo, target_sha, path)
+        ]
+    except (ReportError, generate.ChangelogError) as exc:
+        return None, f"cannot verify source paths in component tags {base_tag}..{target_tag}: {exc}"
+    if not surviving_paths:
+        return None, (
+            f"source commit {source_sha} has no surviving package-source difference "
+            f"between component tags {base_tag} and {target_tag}"
+        )
     if source_sha not in release_delta_commits(repo, baseline_umbrella_sha, target_umbrella_sha):
         if not has_ancestor(repo, source_sha, target_umbrella_sha):
             return None, f"target umbrella tag does not contain source commit {source_sha}"
@@ -965,8 +994,12 @@ def assess_package_candidate(repo: Path, row: dict[str, Any], baseline: dict[str
             reasons.append(f"target: {after_error}")
             continue
         assert before is not None and after is not None
+        component_paths = [
+            path for path in paths
+            if isinstance(path, str) and component_for_path(path)[0] == chart
+        ]
         binding, binding_error = verify_component_binding(
-            repo, chart, before, after, sha,
+            repo, chart, before, after, sha, component_paths,
             baseline_umbrella_sha, target_umbrella_sha,
         )
         if binding_error:
@@ -1120,12 +1153,22 @@ def make_report(repo: Path, target_tag: str, previous_tag: str, mode: str,
                 classification_error = None
 
         if classification_error or classification is None:
+            reason = classification_error or "could not classify release item"
+            if classification_error:
+                for key in sorted(set(issue_keys)):
+                    resolved, _ = classify_jira_keys([key], issues)
+                    if resolved and resolved.get("key"):
+                        group_id = f"jira:{resolved['kind']}:{resolved['key']}"
+                        blocked_jira_groups.setdefault(group_id, []).append({
+                            "entry_id": entry_id(row), "reason": reason,
+                            "check": "classification",
+                        })
             review.append({
                 "entry_id": entry_id(row), "title": row.get("title", "Untitled change"),
                 "sha": row.get("sha"), "pr": row.get("pr"),
                 "jira_keys": issue_keys,
                 "paths": row.get("surviving_paths", row.get("paths", [])),
-                "reason": classification_error or "could not classify release item",
+                "reason": reason,
                 **source_urls(row, github_repo),
             })
             continue
@@ -1246,6 +1289,8 @@ def make_report(repo: Path, target_tag: str, previous_tag: str, mode: str,
             reason = "a linked merge failed package checks"
         elif checks == {"fixVersion"}:
             reason = "a linked merge has a Jira fixVersion mismatch"
+        elif checks == {"classification"}:
+            reason = "a linked merge has ambiguous Jira classification"
         else:
             reason = "a linked merge failed release inclusion checks"
         group_reason = f"Jira {label} {group['key']} withheld because {reason}: " + "; ".join(failure_reasons)
@@ -1510,11 +1555,14 @@ def verify_report_tag_identities(repo: Path, report: dict[str, Any],
                 (component["target_tag"], component["target_tag_object_sha"],
                  component["target_tag_sha"]),
             ])
-    seen: set[str] = set()
+    seen: dict[str, tuple[str, str]] = {}
     for tag, expected_object, expected_commit in expected:
+        identity = (expected_object, expected_commit)
         if tag in seen:
+            if seen[tag] != identity:
+                raise ReportError(f"release report contains conflicting identities for tag {tag}")
             continue
-        seen.add(tag)
+        seen[tag] = identity
         object_sha, commit_sha = tag_shas(repo, tag)
         if object_sha != expected_object or commit_sha != expected_commit:
             raise ReportError(f"release tag {tag} moved while the report was being generated; rerun")
@@ -1552,7 +1600,10 @@ def build_release_report(args: argparse.Namespace, repo: Path,
     included_rows = audit.get("included", [])
     if not isinstance(included_rows, list) or any(not isinstance(row, dict) for row in included_rows):
         raise ReportError("source audit must include an array of included objects")
-    jira_snapshot, jira_provenance = load_jira_snapshot(args.jira, included_rows)
+    if not check_remote_tags and args.jira is None:
+        jira_snapshot, jira_provenance = {"issues": []}, "none"
+    else:
+        jira_snapshot, jira_provenance = load_jira_snapshot(args.jira, included_rows)
     baseline_manifest, baseline_digest, baseline_digest_verified, baseline_release_immutable = load_manifest(
         repo, args.github_repo, previous_tag, "baseline", args.baseline_inventory,
     )

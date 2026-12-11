@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import io
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from base64 import b64encode
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,6 +28,7 @@ FIXED_DATE = "2026-01-01T00:00:00+00:00"
 BASE_TAG = "osac/v0.4.0"
 RC2_TAG = "osac/v0.5.0-rc.2"
 GA_TAG = "osac/v0.5.0"
+TEST_JIRA_API_TOKEN = "fake-secret-token"
 TEST_CODEOWNERS = """\
 * @osac-project/maintainers
 /osac-ui/ @osac-project/wg-ui
@@ -249,8 +253,11 @@ class ReleaseReportCliTest(unittest.TestCase):
             "  print(json.dumps({'ref':'refs/tags/'+tag,'object':{'sha':sha,'type':'tag'}}))\n"
             "elif args[:2] == ['release','view']:\n"
             "  entry=data[args[2]]\n"
+            "  requested=args[args.index('--json')+1].split(',')\n"
             "  assets=[] if entry.get('missing') else [{'name':'umbrella-dependencies.json','digest':entry['digest']}]\n"
-            "  print(json.dumps({'assets':assets,'isImmutable':entry.get('immutable',False)}))\n"
+            "  response={'assets':assets,'isImmutable':entry.get('immutable',False),"
+            "'isDraft':entry.get('draft',False)}\n"
+            "  print(json.dumps({key:value for key,value in response.items() if key in requested}))\n"
             "elif args[:2] == ['release','download']:\n"
             "  entry=data[args[2]]\n"
             "  if os.environ.get('FAKE_GH_MOVE_TAG') == args[2]:\n"
@@ -337,7 +344,6 @@ class ReleaseReportCliTest(unittest.TestCase):
             release_report.codeowner_display_name("@osac-project/wg-release-tools"),
             "@osac-project/wg-release-tools",
         )
-
         cross_team_item = {
             "paths": [
                 "osac-ui/src/main.ts",
@@ -367,6 +373,63 @@ class ReleaseReportCliTest(unittest.TestCase):
                          ["@osac-project/wg-ui"])
         self.assertEqual(release_report.tag_message(self.repo, RC2_TAG, pinned_object),
                          (pinned_object, "Release 0.5.0-rc.2"))
+
+    def test_codeowners_directory_anchors_and_wildcard_limit(self) -> None:
+        rules = release_report.parse_codeowners(
+            "apps/ @example/unanchored\n/apps/ @example/root\n"
+        )
+        self.assertEqual(release_report.codeowners_path_owners("apps/file.go", rules),
+                         ("@example/root",))
+        self.assertEqual(release_report.codeowners_path_owners("team/apps/file.go", rules),
+                         ("@example/unanchored",))
+        with self.assertRaisesRegex(release_report.ReportError, "too many wildcards"):
+            release_report.compile_codeowners_glob("a" + "*?" * 5 + "/file")
+
+    def test_jira_snapshot_type_validation_and_utf8_loading(self) -> None:
+        self.assertEqual(release_report.jira_issue_map({"issues": [
+            {"key": "OSAC-410", "fields": {"summary": "No type"}},
+        ]}), {"OSAC-410": {"key": "OSAC-410", "fields": {"summary": "No type"}}})
+        for issue_type in (None, {"name": 7}, "Feature"):
+            with self.subTest(issue_type=issue_type):
+                with self.assertRaisesRegex(release_report.ReportError, "invalid issue type"):
+                    release_report.jira_issue_map({"issues": [{
+                        "key": "OSAC-410", "fields": {"issuetype": issue_type},
+                    }]})
+        path = self.root / "utf8-jira-snapshot.json"
+        path.write_text(json.dumps({"issues": [{
+            "key": "OSAC-410", "fields": {"summary": "Café"},
+        }]}, ensure_ascii=False), encoding="utf-8")
+        snapshot, provenance = release_report.load_jira_snapshot(path, [])
+        self.assertEqual(provenance, "snapshot")
+        self.assertEqual(snapshot["issues"][0]["fields"]["summary"], "Café")
+
+    def test_offline_inventory_mode_never_attempts_live_jira(self) -> None:
+        seeded = self.seed(jira=True)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {
+                "JIRA_EMAIL": "tester@example.invalid",
+                "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN,
+        }), patch.object(release_report, "open_jira") as open_jira, \
+                redirect_stdout(out), redirect_stderr(err):
+            result = release_report.main([
+                "--repo", str(self.repo), "--target", seeded["target_tag"],
+                "--baseline-inventory", str(seeded["baseline_inventory"]),
+                "--target-inventory", str(seeded["target_inventory"]), "--format", "json",
+            ])
+        self.assertEqual(result, 0, err.getvalue())
+        open_jira.assert_not_called()
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["jira_source"], "none")
+        self.assertIn("Jira snapshot is missing OSAC-410",
+                      report["needs_review"][0]["reason"])
+
+    def test_tag_shas_peels_the_pinned_tag_object(self) -> None:
+        object_sha, commit_sha = "a" * 40, "b" * 40
+        with patch.object(release_report, "git", side_effect=[object_sha, commit_sha]) as git:
+            self.assertEqual(release_report.tag_shas(self.repo, BASE_TAG),
+                             (object_sha, commit_sha))
+        self.assertEqual(git.call_args_list[1].args[1:],
+                         ("rev-parse", "--verify", f"{object_sha}^{{commit}}"))
 
     def test_markdown_groups_candidates_and_review_by_team(self) -> None:
         report = {
@@ -602,6 +665,44 @@ class ReleaseReportCliTest(unittest.TestCase):
         self.assertEqual(markdown.stdout.count("[PR #410]"), 1)
         self.assertEqual(markdown.stdout.count("[PR #411]"), 1)
 
+    def test_ambiguous_jira_row_blocks_each_resolved_feature_group(self) -> None:
+        seeded = self.seed(jira=True)
+        audit = release_report.run_generate(
+            self.repo, BASE_TAG, seeded["target_tag"], "preview",
+        )
+        candidate = audit["included"][0]
+        candidate["entry_id"] = "commit:" + "1" * 40
+        candidate["issue_keys"] = ["OSAC-410"]
+        second_candidate = dict(candidate, entry_id="commit:" + "2" * 40,
+                                issue_keys=["OSAC-411"])
+        ambiguous = dict(candidate, entry_id="commit:" + "3" * 40, sha="f" * 40,
+                         issue_keys=["OSAC-410", "OSAC-411"])
+        unrelated = dict(candidate, entry_id="commit:" + "4" * 40,
+                         issue_keys=["OSAC-412"])
+        audit["included"] = [candidate, second_candidate, ambiguous, unrelated]
+        snapshot = {"issues": [
+            jira_issue("OSAC-410", "Task", parent="OSAC-100"),
+            jira_issue("OSAC-411", "Task", parent="OSAC-200"),
+            jira_issue("OSAC-412", "Bug", summary="Unrelated fix"),
+            jira_issue("OSAC-100", "Feature", summary="First feature"),
+            jira_issue("OSAC-200", "Feature", summary="Second feature"),
+        ]}
+        report = release_report.make_report(
+            self.repo, seeded["target_tag"], BASE_TAG, "preview", "osac-project/osac",
+            audit, json.loads(seeded["baseline_inventory"].read_text(encoding="utf-8")),
+            json.loads(seeded["target_inventory"].read_text(encoding="utf-8")),
+            digest(seeded["baseline_inventory"].read_bytes()),
+            digest(seeded["target_inventory"].read_bytes()), False, False, snapshot, "snapshot",
+        )
+        self.assertEqual(report["features"], [])
+        self.assertEqual([item["key"] for item in report["fixes"]], ["OSAC-412"])
+        review_by_id = {item["entry_id"]: item for item in report["needs_review"]}
+        self.assertIn("withheld because a linked merge has ambiguous Jira classification",
+                      review_by_id[candidate["entry_id"]]["reason"])
+        self.assertIn("withheld because a linked merge has ambiguous Jira classification",
+                      review_by_id[second_candidate["entry_id"]]["reason"])
+        self.assertIn(ambiguous["entry_id"], review_by_id)
+
     def test_feature_group_is_withheld_if_any_linked_merge_is_not_packaged(self) -> None:
         self.commit(self.repo, {
             "proto/base.proto": "message Base {}\n", "CODEOWNERS": TEST_CODEOWNERS,
@@ -702,7 +803,9 @@ class ReleaseReportCliTest(unittest.TestCase):
             self.assertIn("fixVersions", requested_fields)
             self.assertEqual(
                 request.get_header("Authorization"),
-                "Basic " + b64encode(b"tester@example.invalid:fake-secret-token").decode(),
+                "Basic " + b64encode(
+                    f"tester@example.invalid:{TEST_JIRA_API_TOKEN}".encode()
+                ).decode(),
             )
             self.assertEqual(timeout, 20)
             key = request.full_url.split("/issue/", 1)[1].split("?", 1)[0]
@@ -711,7 +814,7 @@ class ReleaseReportCliTest(unittest.TestCase):
 
         with patch.dict(os.environ, {
                 "JIRA_EMAIL": "tester@example.invalid",
-                "JIRA_API_TOKEN": "fake-secret-token",
+                "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN,
         }), patch.object(release_report, "open_jira", fake_urlopen):
             snapshot, provenance = release_report.load_jira_snapshot(
                 None, [{"issue_keys": ["OSAC-410"]}],
@@ -739,7 +842,7 @@ class ReleaseReportCliTest(unittest.TestCase):
 
         with patch.dict(os.environ, {
                 "JIRA_EMAIL": "tester@example.invalid",
-                "JIRA_API_TOKEN": "fake-secret-token",
+                "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN,
         }), patch.object(release_report, "open_jira", missing_issue):
             snapshot, provenance = release_report.load_jira_snapshot(None, audit["included"])
 
@@ -791,7 +894,7 @@ class ReleaseReportCliTest(unittest.TestCase):
 
         with patch.dict(os.environ, {
                 "JIRA_EMAIL": "tester@example.invalid",
-                "JIRA_API_TOKEN": "fake-secret-token",
+                "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN,
         }), patch.object(release_report, "open_jira", missing_parent):
             parent_snapshot, _ = release_report.load_jira_snapshot(None, audit["included"])
         self.assertEqual(parent_snapshot["missing_issues"], ["OSAC-999"])
@@ -821,13 +924,13 @@ class ReleaseReportCliTest(unittest.TestCase):
 
                 with patch.dict(os.environ, {
                         "JIRA_EMAIL": "tester@example.invalid",
-                        "JIRA_API_TOKEN": "fake-secret-token",
+                        "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN,
                 }), patch.object(release_report, "open_jira", denied):
                     with self.assertRaisesRegex(
                             release_report.ReportError,
                             rf"Jira REST authentication or permission failed for OSAC-410 \(HTTP {status}\)") as raised:
                         release_report.load_jira_snapshot(None, [{"issue_keys": ["OSAC-410"]}])
-                self.assertNotIn("fake-secret-token", str(raised.exception))
+                self.assertNotIn(TEST_JIRA_API_TOKEN, str(raised.exception))
 
     def test_live_jira_does_not_forward_credentials_on_redirect(self) -> None:
         request = release_report.urllib.request.Request(
@@ -863,6 +966,19 @@ class ReleaseReportCliTest(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report["features"], [])
         self.assertIn("target component tag osac-ui/v0.5.0-rc.2 does not contain source commit",
+                      report["needs_review"][0]["reason"])
+
+    def test_component_tag_with_reverted_attributed_path_stays_in_review(self) -> None:
+        path = "osac-ui/src/quota.ts"
+        seeded = self.seed(files={path: "export const quota = true;\n"})
+        self.git(self.repo, "rm", path)
+        self.git(self.repo, "commit", "-m", "Revert component source")
+        self.git(self.repo, "tag", "-f", "osac-ui/v0.5.0-rc.2", "HEAD")
+        result = self.run_report(seeded)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["features"], [])
+        self.assertIn("no surviving package-source difference",
                       report["needs_review"][0]["reason"])
 
     def test_unmapped_root_and_proto_only_entries_need_review(self) -> None:
@@ -1031,6 +1147,33 @@ class ReleaseReportCliTest(unittest.TestCase):
         moved = self.run_report(seeded, env=moved_env, inject_inventories=False)
         self.assertEqual((moved.returncode, moved.stdout), (2, ""))
         self.assertIn("GitHub tag ref osac/v0.5.0-rc.2 object SHA", moved.stderr)
+
+    def test_draft_release_is_rejected_even_with_matching_asset_digest(self) -> None:
+        seeded = self.seed()
+        mapping = self.gh_mapping(seeded)
+        mapping[seeded["target_tag"]]["draft"] = True
+        result = self.run_report(
+            seeded, env=self.fake_gh(mapping), inject_inventories=False, use_cache=False,
+        )
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("is a draft", result.stderr)
+
+    def test_duplicate_tag_names_require_matching_object_and_commit_identities(self) -> None:
+        seeded = self.seed()
+        result = self.run_report(seeded)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        component = report["features"][0]["components"]["osac-ui"]
+        component.update(
+            target_tag=report["target"]["tag"],
+            target_tag_object_sha=report["target"]["tag_object_sha"],
+            target_tag_sha=report["target"]["sha"],
+        )
+        repeated = release_report.verify_report_tag_identities(self.repo, report)
+        self.assertEqual(len(repeated), len(set(repeated)))
+        component["target_tag_sha"] = "f" * 40
+        with self.assertRaisesRegex(release_report.ReportError, "conflicting identities"):
+            release_report.verify_report_tag_identities(self.repo, report)
 
     def test_skipped_release_tests_are_confidence_warning_only(self) -> None:
         seeded = self.seed(target_tag_message=(

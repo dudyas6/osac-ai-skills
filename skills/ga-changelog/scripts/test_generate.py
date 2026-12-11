@@ -16,6 +16,7 @@ from unittest.mock import patch
 import generate
 
 SCRIPT = Path(__file__).with_name("generate.py")
+TEST_JIRA_API_TOKEN = "unused-synthetic-token"
 
 class ChangelogCliTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -103,6 +104,33 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual(markdown.returncode, 0, markdown.stderr)
         self.assertIn("## API and schema", markdown.stdout)
         self.assertIn("/pull/4", markdown.stdout)
+
+    def test_nonpositive_pr_and_jira_suffixes_are_not_emitted(self) -> None:
+        self.commit({"proto/base.proto": "base\n"}, "Base")
+        self.tag("0.4.0")
+        change = self.commit({"proto/new.proto": "new\n"},
+                             "OSAC-0: Preserve for review (#0)")
+        self.tag("0.5.0")
+        data = self.audit()
+        entry = next(item for item in data["included"] if item["sha"] == change)
+        self.assertIsNone(entry["pr"])
+        self.assertEqual(entry["issue_keys"], [])
+
+    def test_github_repo_is_validated_before_render_and_fingerprinting(self) -> None:
+        self.commit({"proto/base.proto": "base\n"}, "Base")
+        self.tag("0.4.0")
+        self.commit({"proto/new.proto": "new\n"}, "New API (#9)")
+        self.tag("0.5.0")
+        rejected = self.run_cli("--github-repo", "owner/repo/extra")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertEqual(rejected.stdout, "")
+        self.assertIn("owner/repository", rejected.stderr)
+        with self.assertRaisesRegex(generate.ChangelogError, "owner/repository"):
+            generate.audit_fingerprint({"github_repo": "invalid"})
+        with self.assertRaisesRegex(generate.ChangelogError, "owner/repository"):
+            generate.markdown("osac/v0.4.0", "osac/v0.5.0", "osac/v", [], "invalid")
+        self.assertEqual(generate.validate_github_repo("osac-project/osac"),
+                         "osac-project/osac")
 
     def test_rc1_preview_and_final_reconciliation(self) -> None:
         stamp_path = "osac-installer/charts/osac/values.yaml"
@@ -398,11 +426,27 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual(data["included"][0]["surviving_paths"], sorted(base))
         self.assertIn(stamp, [entry["sha"] for entry in data["excluded"]])
 
+    def test_anchored_scalar_edit_with_image_pin_remains_product_change(self) -> None:
+        path = "osac-ui/charts/ui/values.yaml"
+        base = ("startupScript: &script |\n"
+                "  echo old\n"
+                "images:\n  ui: ghcr.io/osac-project/osac-ui:main\n")
+        self.commit({path: base}, "Base")
+        self.tag("0.4.0")
+        change = self.commit({path: base.replace("echo old", "echo new")
+                              .replace(":main", ":sha-1111111")},
+                             "Change startup script and pin UI")
+        self.tag("0.5.0")
+        data = self.audit()
+        entry = next(item for item in data["included"] if item["sha"] == change)
+        self.assertEqual(entry["surviving_paths"], [path])
+
     def test_filter_excludes_internal_changes_and_preserves_product_changes(self) -> None:
         self.commit({
             "proto/base.proto": "base",
             "osac-csi-driver/Containerfile": "FROM registry.example/csi:1\n",
             "osac-ui/Containerfile": "FROM registry.example/ui:1\n",
+            "osac-aap/pyproject.toml": '[project]\nname = "demo"\ndependencies = ["lib==1"]\n',
         }, "Base")
         self.tag("0.4.0")
         internal_paths = [
@@ -425,6 +469,8 @@ class ChangelogCliTest(unittest.TestCase):
             ("osac-aap/collections/requirements.yml", "NO-ISSUE: Update dependency ansible.hub"),
         ]:
             content = "new dependency"
+            if path.endswith("pyproject.toml"):
+                content = '[project]\nname = "demo"\ndependencies = ["lib==2"]\n'
             if path.endswith("Containerfile"):
                 image = "csi" if "csi" in path else "ui"
                 content = f"FROM registry.example/{image}:2\n"
@@ -484,6 +530,52 @@ class ChangelogCliTest(unittest.TestCase):
         data = self.audit()
         self.assertEqual([entry["sha"] for entry in data["included"]], [runtime])
         self.assertEqual(data["included"][0]["surviving_paths"], [path])
+
+    def test_pyproject_scripts_are_runtime_edits_even_with_dependency_change(self) -> None:
+        path = "osac-aap/pyproject.toml"
+        base = ('[project]\nname = "demo"\ndependencies = ["lib==1"]\n'
+                '[project.scripts]\nosac-demo = "demo:main"\n')
+        self.commit({path: base}, "Base")
+        self.tag("0.4.0")
+        runtime = self.commit({path: base.replace("lib==1", "lib==2")
+                               .replace("demo:main", "demo:cli")},
+                              "Change package command")
+        self.tag("0.5.0")
+        data = self.audit()
+        self.assertIn(runtime, [entry["sha"] for entry in data["included"]])
+        self.assertEqual(data["included"][0]["surviving_paths"], [path])
+
+    def test_containerfile_continuation_is_kept_but_standalone_from_bump_is_filtered(self) -> None:
+        path = "osac-ui/Containerfile"
+        base = ("RUN echo setup \\\n# Dockerfile comment in the continued RUN\n"
+                "FROM registry.example/app:1\n"
+                "FROM registry.example/base:1\n")
+        self.commit({path: base}, "Base")
+        self.tag("0.4.0")
+        continuation = self.commit({path: base.replace("app:1", "app:2")},
+                                   "Change continued RUN argument")
+        self.tag("0.5.0-rc.1")
+        self.assertFalse(generate.filtered_endpoint_only(
+            self.repo, self.git("rev-parse", "osac/v0.4.0^{commit}"),
+            self.git("rev-parse", "osac/v0.5.0-rc.1^{commit}"), path,
+        ))
+        preview = self.audit("--mode", "preview", "--range", "0.4.0..0.5.0-rc.1")
+        self.assertIn(continuation, [entry["sha"] for entry in preview["included"]])
+        rc_content = base.replace("app:1", "app:2")
+        standalone = self.commit({path: rc_content.replace("base:1", "base:2")},
+                                 "Bump base image")
+        self.tag("0.5.0")
+        final = self.audit()
+        self.assertIn(continuation, [entry["sha"] for entry in final["included"]])
+        self.assertIn(standalone, [entry["sha"] for entry in final["excluded"]])
+        self.assertTrue(generate.container_version_only(
+            self.repo, self.git("rev-parse", "osac/v0.5.0-rc.1^{commit}"),
+            standalone, path,
+        ))
+        self.assertTrue(generate.filtered_endpoint_only(
+            self.repo, self.git("rev-parse", "osac/v0.5.0-rc.1^{commit}"),
+            standalone, path,
+        ))
 
     def test_runtime_txt_and_unknown_roots_stay_visible_for_review(self) -> None:
         self.commit({"proto/base.proto": "base\n"}, "Base")
@@ -551,6 +643,14 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual([e["reason"] for e in before_reversal["excluded"]],
                          ["change already present in previous GA"])
         self.assertEqual([e["pr"] for e in self.audit()["included"]], [2, 4])
+
+    def test_revert_probe_requires_the_original_edited_location(self) -> None:
+        base = b"before\nold value\nafter\n"
+        changed = b"before\nnew value\nafter\n"
+        elsewhere = b"before\nrewritten\nafter\nold value\n"
+        self.assertFalse(generate.replacement_was_reverted(base, changed, elsewhere))
+        reverted = b"before\nold value\nafter\n"
+        self.assertTrue(generate.replacement_was_reverted(base, changed, reverted))
 
     def test_partial_reverts_with_supported_prefixes(self) -> None:
         subjects = [
@@ -803,6 +903,24 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual(preview["previous"], "osac/v0.4.10")
         self.assertEqual(self.audit()["previous"], "osac/v0.4.10")
 
+    def test_rc1_backfill_uses_pinned_internal_baseline(self) -> None:
+        self.commit({"proto/base.proto": "base\n"}, "Base")
+        self.tag("0.4.0")
+        self.commit({"proto/patch.proto": "patch\n"}, "Patch release")
+        self.tag("0.4.1")
+        self.commit({"proto/rc.proto": "candidate\n"}, "RC1 candidate")
+        self.tag("0.5.0-rc.1")
+        self.commit({"proto/ga.proto": "final\n"}, "GA addition")
+        self.tag("0.5.0")
+        backfill = self.audit("--range", "0.4.0..0.5.0", "--rc1", "0.5.0-rc.1")
+        self.assertEqual(backfill["previous"], "osac/v0.4.0")
+        markdown = self.run_cli("--range", "0.4.0..0.5.0", "--rc1", "0.5.0-rc.1")
+        self.assertEqual(markdown.returncode, 0, markdown.stderr)
+        self.assertIn("internal RC1 snapshot uses the GA draft's pinned baseline", markdown.stdout)
+        preview = self.run_cli("--mode", "preview", "--range", "0.4.0..0.5.0-rc.1")
+        self.assertEqual(preview.returncode, 2)
+        self.assertIn("nearest eligible GA osac/v0.4.1", preview.stderr)
+
     def test_reverted_rc1_edit_on_surviving_path_and_stamp_churn(self) -> None:
         path = "osac-installer/charts/osac/values.yaml"
         base = "images:\n  osac:\n    tag: old\nreplicaCount: 1\nfeature: false\n"
@@ -857,12 +975,9 @@ class ChangelogCliTest(unittest.TestCase):
         self.git("config", "remote.origin.url", "file:///nonexistent/osac")
         self.git("config", "remote.origin.promisor", "true")
         self.git("config", "extensions.partialClone", "origin")
-        marker = self.repo / "asked-for-credentials"
-        askpass = self.repo / "askpass.sh"
-        askpass.write_text(f"#!/bin/sh\nprintf asked > '{marker}'\nexit 1\n")
-        askpass.chmod(0o755)
-        env = {**self.env, "GIT_ASKPASS": str(askpass), "GIT_TERMINAL_PROMPT": "0",
-               "JIRA_API_TOKEN": "unused-synthetic-token"}
+        trace = self.repo / "offline-trace.json"
+        env = {**self.env, "GIT_TRACE2_EVENT": str(trace),
+               "GIT_TERMINAL_PROMPT": "0", "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN}
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--repo", str(self.repo), "--format", "json"],
             env=env, text=True, capture_output=True, check=False, timeout=15,
@@ -870,7 +985,35 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertIn("all needed objects", result.stderr)
-        self.assertFalse(marker.exists())
+        self.assertFalse(self.trace_has_fetch(trace))
+
+        # Prove the trace assertion detects an attempted lazy fetch using only
+        # a deliberately missing local file remote, never an external host.
+        probe_trace = self.repo / "fetch-probe-trace.json"
+        probe_env = {**self.env, "GIT_TRACE2_EVENT": str(probe_trace),
+                     "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"}
+        probe_env.pop("GIT_NO_LAZY_FETCH", None)
+        probe = subprocess.run(
+            ["git", "cat-file", "blob", blob], cwd=self.repo, env=probe_env,
+            text=True, capture_output=True, check=False, timeout=15,
+        )
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertTrue(self.trace_has_fetch(probe_trace), probe.stderr)
+
+    @staticmethod
+    def trace_has_fetch(path: Path) -> bool:
+        if not path.exists():
+            return False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            argv = event.get("argv") if isinstance(event, dict) else None
+            if isinstance(event, dict) and event.get("event") == "child_start" and isinstance(argv, list):
+                if any(argument == "fetch" or argument.endswith("/fetch") for argument in argv):
+                    return True
+        return False
 
 if __name__ == "__main__":
     unittest.main()

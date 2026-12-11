@@ -231,6 +231,11 @@ def group_key(key: str, issues: dict[str, dict]) -> tuple[str | None, str]:
             return None, f"missing Jira issue {current}"
         kind = issue_type(issue).lower()
         if kind in ("feature", "feature request"):
+            feature_links = [issue[name] for name in ("feature", "feature_key")
+                             if issue.get(name) is not None]
+            feature_keys = [key_of(link) for link in feature_links]
+            if any(link is None for link in feature_keys) or len(set(feature_keys)) > 1:
+                return None, f"conflicting Feature links for {current}"
             return current, "Feature ancestor candidate"
         links = [issue[name] for name in ("feature", "feature_key", "parent")
                  if issue.get(name) is not None]
