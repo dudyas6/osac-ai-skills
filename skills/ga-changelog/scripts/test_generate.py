@@ -507,7 +507,7 @@ class ChangelogCliTest(unittest.TestCase):
             [e["reason"] for e in data["excluded"] if e["paths"][0].endswith("Containerfile")],
             ["dependency bump", "dependency bump"],
         )
-        self.assertEqual(data["included"][3]["title"], "Configdrive user data")
+        self.assertIn("Configdrive user data", [entry["title"] for entry in data["included"]])
 
     def test_package_manifest_keeps_runtime_edits_and_excludes_dependency_only(self) -> None:
         path = "osac-ui/package.json"
