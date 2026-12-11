@@ -17,12 +17,11 @@ from pathlib import Path
 
 # A direct CLI run should not leave an import cache in the skill checkout.
 sys.dont_write_bytecode = True
-from generate import audit_fingerprint
+from generate import ChangelogError, audit_fingerprint, validate_github_repo
 
 
 KEY_RE = re.compile(r"OSAC-[1-9][0-9]*\Z")
 SHA_RE = re.compile(r"[0-9a-f]{40,64}\Z")
-GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 JIRA_ISSUE_URL = "https://redhat.atlassian.net/rest/api/3/issue/"
 MAX_JIRA_ISSUES = 500
 MAX_JIRA_RESPONSE_BYTES = 1_000_000
@@ -81,11 +80,13 @@ def validate_audit(audit: dict) -> None:
     if not all(isinstance(audit[key], str) and SHA_RE.fullmatch(audit[key])
                for key in ("previous_sha", "current_sha")):
         raise CurateError("audit release SHAs are invalid")
+    github_repo = audit.get("github_repo", "osac-project/osac")
+    try:
+        validate_github_repo(github_repo)
+    except ChangelogError as exc:
+        raise CurateError(str(exc)) from exc
     if audit["audit_fingerprint"] != audit_fingerprint(audit):
         raise CurateError("audit fingerprint mismatch; regenerate the audit")
-    github_repo = audit.get("github_repo", "osac-project/osac")
-    if not isinstance(github_repo, str) or not GITHUB_REPO_RE.fullmatch(github_repo):
-        raise CurateError("audit github_repo must be a GitHub owner/repository")
     entries = audit["included"]
     if not isinstance(entries, list):
         raise CurateError("audit included must be a list")

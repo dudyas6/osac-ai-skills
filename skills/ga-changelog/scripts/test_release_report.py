@@ -382,6 +382,15 @@ class ReleaseReportCliTest(unittest.TestCase):
                          ("@example/root",))
         self.assertEqual(release_report.codeowners_path_owners("team/apps/file.go", rules),
                          ("@example/unanchored",))
+        nested_rules = release_report.parse_codeowners("apps/src/ @example/nested\n")
+        self.assertEqual(
+            release_report.codeowners_path_owners("apps/src/file.go", nested_rules),
+            ("@example/nested",),
+        )
+        self.assertEqual(
+            release_report.codeowners_path_owners("team/apps/src/file.go", nested_rules),
+            (),
+        )
         with self.assertRaisesRegex(release_report.ReportError, "too many wildcards"):
             release_report.compile_codeowners_glob("a" + "*?" * 5 + "/file")
 

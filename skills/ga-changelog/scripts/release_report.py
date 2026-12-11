@@ -109,7 +109,9 @@ def parse_codeowners(contents: str) -> list[tuple[str, tuple[str, ...], str, re.
         elif pattern.endswith("/"):
             kind = "directory"
             normalized = normalized.rstrip("/")
-            matcher_pattern = normalized if pattern.startswith("/") else f"**/{normalized}"
+            matcher_pattern = normalized
+            if not pattern.startswith("/") and "/" not in normalized:
+                matcher_pattern = f"**/{normalized}"
             matcher = compile_codeowners_glob(matcher_pattern)
         elif "/" not in normalized:
             kind, matcher = "basename", compile_codeowners_glob(normalized)

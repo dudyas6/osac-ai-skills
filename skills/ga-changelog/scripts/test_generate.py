@@ -461,6 +461,7 @@ class ChangelogCliTest(unittest.TestCase):
             "osac-ui/.cursor/rules/settings.json",
         ]
         excluded = [self.commit({path: "internal"}, "NO-ISSUE: Improve tooling") for path in internal_paths]
+        pyproject_dependency = None
         for path, subject in [
             ("fulfillment-service/go.mod", "OSAC-4: Bump module"),
             ("osac-csi-driver/Containerfile", "OSAC-2: osac-csi-driver: bump builder image"),
@@ -474,7 +475,10 @@ class ChangelogCliTest(unittest.TestCase):
             if path.endswith("Containerfile"):
                 image = "csi" if "csi" in path else "ui"
                 content = f"FROM registry.example/{image}:2\n"
-            excluded.append(self.commit({path: content}, subject))
+            change = self.commit({path: content}, subject)
+            excluded.append(change)
+            if path.endswith("pyproject.toml"):
+                pyproject_dependency = change
         included = [
             self.commit({"osac-ui/libs/types/src/type_pb.ts": "generated API change"},
                         "OSAC-3: bump UI protobuf types to v0.0.133"),
@@ -488,8 +492,17 @@ class ChangelogCliTest(unittest.TestCase):
         ]
         self.tag("0.5.0")
         data = self.audit()
-        self.assertEqual([e["sha"] for e in data["included"]], included)
-        self.assertEqual([e["sha"] for e in data["excluded"]], excluded)
+        expected_included = included
+        expected_excluded = excluded
+        if generate.tomllib is None:
+            self.assertIsNotNone(pyproject_dependency)
+            expected_included = [pyproject_dependency, *included]
+            expected_excluded = [sha for sha in excluded if sha != pyproject_dependency]
+        self.assertEqual([e["sha"] for e in data["included"]], expected_included)
+        self.assertEqual([e["sha"] for e in data["excluded"]], expected_excluded)
+        if generate.tomllib is None:
+            retained = next(e for e in data["included"] if e["sha"] == pyproject_dependency)
+            self.assertEqual(retained["surviving_paths"], ["osac-aap/pyproject.toml"])
         self.assertEqual(
             [e["reason"] for e in data["excluded"] if e["paths"][0].endswith("Containerfile")],
             ["dependency bump", "dependency bump"],
@@ -975,6 +988,7 @@ class ChangelogCliTest(unittest.TestCase):
         self.git("config", "remote.origin.url", "file:///nonexistent/osac")
         self.git("config", "remote.origin.promisor", "true")
         self.git("config", "extensions.partialClone", "origin")
+        object_database = self.object_database_state()
         trace = self.repo / "offline-trace.json"
         env = {**self.env, "GIT_TRACE2_EVENT": str(trace),
                "GIT_TERMINAL_PROMPT": "0", "JIRA_API_TOKEN": TEST_JIRA_API_TOKEN}
@@ -985,23 +999,33 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertIn("all needed objects", result.stderr)
-        self.assertFalse(self.trace_has_fetch(trace))
+        self.assertFalse(self.trace_has_transport(trace))
+        self.assertEqual(self.object_database_state(), object_database)
 
-        # Prove the trace assertion detects an attempted lazy fetch using only
-        # a deliberately missing local file remote, never an external host.
+        # Even when Git ignores GIT_NO_LAZY_FETCH, the protocol allowlist must
+        # prevent starting a transport for this deliberately missing local remote.
         probe_trace = self.repo / "fetch-probe-trace.json"
         probe_env = {**self.env, "GIT_TRACE2_EVENT": str(probe_trace),
-                     "GIT_ALLOW_PROTOCOL": "file", "GIT_TERMINAL_PROMPT": "0"}
+                     "GIT_TERMINAL_PROMPT": "0"}
         probe_env.pop("GIT_NO_LAZY_FETCH", None)
+        self.assertEqual(probe_env.get("GIT_ALLOW_PROTOCOL"), "")
         probe = subprocess.run(
             ["git", "cat-file", "blob", blob], cwd=self.repo, env=probe_env,
             text=True, capture_output=True, check=False, timeout=15,
         )
         self.assertNotEqual(probe.returncode, 0)
-        self.assertTrue(self.trace_has_fetch(probe_trace), probe.stderr)
+        self.assertFalse(self.trace_has_transport(probe_trace), probe.stderr)
+        self.assertEqual(self.object_database_state(), object_database)
+
+    def object_database_state(self) -> dict[str, bytes]:
+        object_root = self.repo / ".git" / "objects"
+        return {
+            path.relative_to(object_root).as_posix(): path.read_bytes()
+            for path in object_root.rglob("*") if path.is_file()
+        }
 
     @staticmethod
-    def trace_has_fetch(path: Path) -> bool:
+    def trace_has_transport(path: Path) -> bool:
         if not path.exists():
             return False
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -1011,7 +1035,10 @@ class ChangelogCliTest(unittest.TestCase):
                 continue
             argv = event.get("argv") if isinstance(event, dict) else None
             if isinstance(event, dict) and event.get("event") == "child_start" and isinstance(argv, list):
-                if any(argument == "fetch" or argument.endswith("/fetch") for argument in argv):
+                executable = Path(argv[0]).name if argv and isinstance(argv[0], str) else ""
+                if executable.startswith("git-remote-") or executable in {
+                    "ssh", "ssh.exe", "plink", "tortoiseplink",
+                }:
                     return True
         return False
 

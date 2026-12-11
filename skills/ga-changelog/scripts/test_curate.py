@@ -152,6 +152,15 @@ class CurateCliTest(unittest.TestCase):
         self.assertEqual(empty_jira.stdout, "")
         self.assertIn("Jira snapshot needs", empty_jira.stderr)
 
+    def test_invalid_github_repo_is_reported_before_fingerprint_mismatch(self) -> None:
+        audit = copy.deepcopy(self.audit_data)
+        audit["github_repo"] = "owner/repository/extra"
+        result = self.run_cli(audit)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("--github-repo must be a GitHub owner/repository", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_unlinked_entry_is_kept_in_needs_review(self) -> None:
         audit = copy.deepcopy(self.audit_data)
         audit["included"][0]["issue_keys"] = []
