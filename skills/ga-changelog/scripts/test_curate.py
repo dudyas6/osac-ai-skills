@@ -152,15 +152,6 @@ class CurateCliTest(unittest.TestCase):
         self.assertEqual(empty_jira.stdout, "")
         self.assertIn("Jira snapshot needs", empty_jira.stderr)
 
-    def test_invalid_github_repo_is_reported_before_fingerprint_mismatch(self) -> None:
-        audit = copy.deepcopy(self.audit_data)
-        audit["github_repo"] = "owner/repository/extra"
-        result = self.run_cli(audit)
-        self.assertEqual(result.returncode, 2)
-        self.assertEqual(result.stdout, "")
-        self.assertIn("--github-repo must be a GitHub owner/repository", result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-
     def test_unlinked_entry_is_kept_in_needs_review(self) -> None:
         audit = copy.deepcopy(self.audit_data)
         audit["included"][0]["issue_keys"] = []
@@ -215,12 +206,21 @@ class CurateCliTest(unittest.TestCase):
                 self.assertIn("decision", result.stderr)
                 self.assertIn("does not match", result.stderr)
 
-    def test_fingerprint_and_decision_ids_are_checked(self) -> None:
+    def test_fingerprint_repo_and_decision_validation(self) -> None:
         corrupt = copy.deepcopy(self.audit_data)
         corrupt["included"][0]["title"] = "Changed without new fingerprint"
         result = self.run_cli(corrupt)
         self.assertEqual(result.stdout, "")
         self.assertIn("fingerprint mismatch", result.stderr)
+
+        malformed_repo = copy.deepcopy(self.audit_data)
+        malformed_repo["github_repo"] = "owner/repository/extra"
+        repo_result = self.run_cli(malformed_repo)
+        self.assertEqual(repo_result.returncode, 2)
+        self.assertEqual(repo_result.stdout, "")
+        self.assertIn("--github-repo must be a GitHub owner/repository", repo_result.stderr)
+        self.assertNotIn("Traceback", repo_result.stderr)
+
         decisions = self.decision_record()
         decisions["decisions"].append(dict(decisions["decisions"][0]))
         duplicate = self.run_cli(decisions=decisions)
