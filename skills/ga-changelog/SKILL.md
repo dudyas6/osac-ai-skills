@@ -4,7 +4,7 @@ description: >-
   Draft OSAC GA changes or provisional cumulative RC previews from exact local
   release tags, with optional offline or live Jira grouping for human review.
 metadata:
-  version: "2.4.1"
+  version: "3.0.0"
 ---
 
 # OSAC release change drafts
@@ -160,13 +160,8 @@ Jira grouping rejects the decision even when the release audit is unchanged.
 An RC1 decision therefore cannot carry to RC2 or GA, even if its issue, path,
 or commit survives.
 
-The separate [release_report.py](scripts/release_report.py) has its own networked
-reporting path and is outside this local draft workflow.
-
 Run the CLI tests in [test_generate.py](scripts/test_generate.py),
-[test_curate.py](scripts/test_curate.py), and
-[test_release_report.py](scripts/test_release_report.py) from the repository
-root:
+[test_curate.py](scripts/test_curate.py) from the repository root:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
