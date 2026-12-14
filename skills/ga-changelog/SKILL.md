@@ -114,10 +114,10 @@ Paths do not establish feature identity. No direct RC1-to-GA report is produced.
 Run [curate.py](scripts/curate.py) on the JSON audit. Its [draft renderer](scripts/draft.py)
 builds **Features**, **Fixes**, and **Needs review**. JSON is the default and
 retains the review evidence. Markdown is a concise list of titles with Jira
-and PR links; it omits package, audit, and review annotations. Leading bracket
-labels such as `[Internal]` and `[Stabilization]` are removed from displayed
-titles. The same command works without Jira and can optionally use a snapshot
-or make read-only Jira calls.
+and PR links; it omits code, package, audit, and review evidence. JSON retains
+the detailed evidence for review. Leading bracket labels such as `[Internal]`
+and `[Stabilization]` are removed from displayed titles. The same command works
+without Jira and can optionally use a snapshot or make read-only Jira calls.
 
 ```sh
 # With published package evidence and no Jira calls.

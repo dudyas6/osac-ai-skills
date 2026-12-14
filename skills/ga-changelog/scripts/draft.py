@@ -355,31 +355,6 @@ def draft_rows(groups: list[dict]) -> dict[str, list[tuple[dict, list[dict], dic
     return rows
 
 
-def git_only_details(entry: dict) -> list[str]:
-    evidence = entry.get("git_only", {})
-    lines = []
-    for reason in evidence.get("reasons", []):
-        lines.append(f"  - Needs review: {markdown_text(reason)}")
-    for surface in evidence.get("code_evidence", []):
-        path = markdown_text(surface.get("file", "unknown file"))
-        symbol = markdown_text(surface.get("symbol", "unknown symbol"))
-        lines.append(f"  - Code evidence: `{path}` · `{symbol}` ({markdown_text(surface.get('surface', 'code'))})")
-        lines.append(f"    - Before: {markdown_text(surface.get('before', ''))}")
-        lines.append(f"    - After: {markdown_text(surface.get('after', ''))}")
-    delivery = evidence.get("delivery")
-    if isinstance(delivery, dict):
-        included = []
-        for chart in delivery.get("charts", []):
-            if chart.get("result") != TARGET_ONLY:
-                continue
-            before = (chart.get("baseline") or {}).get("version", "unknown")
-            after = (chart.get("target") or {}).get("version", "unknown")
-            included.append(f"{chart.get('chart')}: {before} → {after} component source")
-        for detail in sorted(included):
-            lines.append(f"  - Release evidence: {markdown_text(detail)}")
-    return lines
-
-
 def entry_links(entry: dict, github_repo: str, include_jira: bool) -> list[str]:
     if pr := entry.get("pr"):
         refs = [f"[#{pr}](https://github.com/{github_repo}/pull/{pr})"]
@@ -395,6 +370,12 @@ def entry_links(entry: dict, github_repo: str, include_jira: bool) -> list[str]:
 def display_title(value: str) -> str:
     """Remove leading Jira labels such as [Internal] from rendered titles."""
     return " ".join(TITLE_LABEL_PREFIX.sub("", value.strip()).split())
+
+
+def git_only_display_title(value: str) -> str:
+    """Polish a Git-only title for release-note readers."""
+    title = re.sub(r"\s+\(epic\)$", "", display_title(value), flags=re.I).strip()
+    return title[:1].upper() + title[1:] if title else title
 
 
 def markdown(report: dict, github_repo: str) -> str:
@@ -418,27 +399,26 @@ def markdown(report: dict, github_repo: str) -> str:
         else:
             section = sorted(rows[kind], key=lambda item: (item[0].get("title") or item[1][0]["title"]).casefold())
         for row, entries, group in section:
-            title = markdown_text(display_title(row.get("title") or entries[0]["title"]))
+            format_title = git_only_display_title if group.get("git_only_mode") else display_title
+            title = markdown_text(format_title(row.get("title") or entries[0]["title"]))
             jira = group["jira"]
             include_jira = jira_source != "none"
             if jira or len(entries) > 1:
                 jira_link = f" ([{jira['key']}]({jira['url']}))" if jira and include_jira else ""
+                if group.get("git_only_mode") and lines[-1]:
+                    lines.append("")
                 lines.extend([f"### {title}{jira_link}", ""])
                 for entry in entries:
                     refs = entry_links(entry, github_repo, include_jira)
-                    related_title = markdown_text(display_title(entry["title"]))
+                    related_title = markdown_text(format_title(entry["title"]))
                     if refs:
                         related_title += f" ({', '.join(refs)})"
                     lines.append(f"- {related_title}")
-                    if group.get("git_only_mode"):
-                        lines.extend(git_only_details(entry))
                 lines.append("")
             else:
                 entry = entries[0]
                 refs = entry_links(entry, github_repo, include_jira)
                 source = f" ({', '.join(refs)})" if refs else ""
                 lines.append(f"- {title}{source}")
-                if group.get("git_only_mode"):
-                    lines.extend(git_only_details(entry))
         lines.append("")
     return "\n".join(lines)

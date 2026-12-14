@@ -679,10 +679,13 @@ class GitOnlyClassificationTest(unittest.TestCase):
                                    "current": audit["current"], "jira_source": "none",
                                    "groups": groups}, "osac-project/osac")
         self.assertIn("## Features (3)", rendered)
-        self.assertIn("Code evidence:", rendered)
-        self.assertIn("Before:", rendered)
-        self.assertIn("After:", rendered)
-        self.assertIn("Release evidence:", rendered)
+        self.assertIn("### Cluster upgrades", rendered)
+        self.assertIn("\n\n### Cluster upgrades", rendered)
+        self.assertIn("Choose a cluster upgrade from its details", rendered)
+        self.assertIn("[#2202]", rendered)
+        self.assertIn("[#2627]", rendered)
+        for annotation in ("Code evidence:", "Release evidence:", "Needs review:", "Before:", "After:"):
+            self.assertNotIn(annotation, rendered)
         for pr in (2180, 2498, 2319, 2644):
             self.assertNotIn(f"#{pr}", rendered)
         replay = curate.group_audit(audit, None, {}, inventories, self.repo)
