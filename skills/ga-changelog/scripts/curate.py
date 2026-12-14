@@ -18,7 +18,8 @@ from pathlib import Path
 # A direct CLI run should not leave an import cache in the skill checkout.
 sys.dont_write_bytecode = True
 from draft import (
-    DraftError, checked_note, draft_rows, markdown, package_evidence, read_inventory, read_pr_notes,
+    DraftError, checked_note, draft_rows, git_only_evidence, markdown, package_evidence,
+    read_inventory, read_pr_context, read_pr_notes,
 )
 from generate import ChangelogError, audit_fingerprint, fingerprint, git, resolve_commit, validate_github_repo
 
@@ -278,7 +279,8 @@ def group_key(key: str, issues: dict[str, dict], issue_evidence: dict) -> tuple[
 
 
 def group_audit(audit: dict, issues: dict[str, dict] | None, pr_notes: dict[int, dict],
-                inventories: dict | None, repo: Path | None) -> list[dict]:
+                inventories: dict | None, repo: Path | None,
+                pr_context: dict[int, dict] | None = None) -> list[dict]:
     groups: dict[str, dict] = {}
     github_repo = audit.get("github_repo", "osac-project/osac")
     for entry in audit["included"]:
@@ -291,7 +293,7 @@ def group_audit(audit: dict, issues: dict[str, dict] | None, pr_notes: dict[int,
         roots = {root for root, _ in resolved if root}
         problems = [reason for root, reason in resolved if root is None]
         if issues is None:
-            problems.append("No author classification and Jira enrichment omitted")
+            problems.append("Git-only code and release evidence are assessed per entry")
         elif not links:
             problems.append("no Jira link")
         if len(roots) > 1:
@@ -319,6 +321,8 @@ def group_audit(audit: dict, issues: dict[str, dict] | None, pr_notes: dict[int,
             "entries": [],
             "prs": [],
         })
+        if issues is None:
+            group["git_only_mode"] = True
         pr = entry.get("pr")
         if pr is not None and (not isinstance(pr, int) or isinstance(pr, bool) or pr < 1):
             raise CurateError(f"audit entry {entry['entry_id']} has an invalid PR number")
@@ -338,8 +342,13 @@ def group_audit(audit: dict, issues: dict[str, dict] | None, pr_notes: dict[int,
             "review": entry.get("review"),
             "author_notes": notes,
             "blocked_jira": any("conflicting" in problem or "cyclic" in problem for problem in problems),
-            "package": package_evidence(entry, inventories, repo),
+            "package": package_evidence(entry, inventories, repo) if issues is not None else None,
         }
+        if issues is None:
+            candidate["git_only"] = git_only_evidence(
+                {**entry, "release_notes": notes}, audit, repo, inventories, pr_context or {},
+            )
+            candidate["package"] = candidate["git_only"].get("delivery")
         candidate["evidence_fingerprint"] = fingerprint({
             "candidate": candidate, "jira_group": group["jira"], "jira_context": issue_evidence,
         })
@@ -412,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="read referenced issues from Jira using JIRA_EMAIL and JIRA_API_TOKEN")
     parser.add_argument("--decisions", type=Path, help="explicit reviewer-authored decisions for this exact audit")
     parser.add_argument("--pr-notes", type=Path, help="saved author release notes keyed by PR")
+    parser.add_argument("--pr-context", type=Path,
+                        help="offline PR titles/descriptions as non-gating Git-only context")
     parser.add_argument("--baseline-inventory", type=Path, help="published previous GA umbrella-dependencies.json")
     parser.add_argument("--target-inventory", type=Path, help="published target umbrella-dependencies.json")
     parser.add_argument("--repo", type=Path, help="local OSAC checkout for component source comparisons")
@@ -429,10 +440,13 @@ def main(argv: list[str] | None = None) -> int:
                 "target": read_inventory(args.target_inventory, audit["current"]),
             }
         if args.repo:
-            if not inventories:
+            if not inventories and (args.jira or args.jira_live):
                 raise CurateError("--repo requires both package inventories")
             if git(args.repo, "rev-parse", "--is-shallow-repository") == "true":
-                raise CurateError("package source comparisons require a full local checkout")
+                message = ("package source comparisons require a full local checkout"
+                           if args.jira or args.jira_live
+                           else "release source comparisons require a full local checkout")
+                raise CurateError(message)
             for tag_field in ("previous", "current"):
                 if resolve_commit(args.repo, audit[tag_field]) != audit[tag_field + "_sha"]:
                     raise CurateError(f"local {audit[tag_field]} does not match the audit commit")
@@ -440,7 +454,9 @@ def main(argv: list[str] | None = None) -> int:
         issues = snapshot_issues(snapshot) if snapshot is not None else None
         github_repo = audit.get("github_repo", "osac-project/osac")
         pr_notes = read_pr_notes(read_json(args.pr_notes), github_repo) if args.pr_notes else {}
-        groups = group_audit(audit, issues, pr_notes, inventories, args.repo)
+        pr_context = (read_pr_context(read_json(args.pr_context), github_repo)
+                      if args.pr_context and issues is None else {})
+        groups = group_audit(audit, issues, pr_notes, inventories, args.repo, pr_context)
         if args.decisions:
             apply_decisions(audit, groups, read_json(args.decisions))
         direct_keys = {ref["key"] for group in groups for entry in group["entries"] for ref in entry["jira_refs"]}

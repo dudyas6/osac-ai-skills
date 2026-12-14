@@ -12,6 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from generate import ChangelogError, git_bytes, git_env, resolve_commit, strip_issue_prefix
+from git_features import analyze_entry, attach_delivery
 
 
 COMPONENT_CHARTS = {
@@ -26,6 +27,7 @@ CHART_COMPONENTS = {
     **{chart: component for component, chart in COMPONENT_CHARTS.items()},
     "bare-metal-fulfillment-operator-crds": "bare-metal-fulfillment-operator",
     "osac-operator-crds": "osac-operator",
+    "osac": "osac",
 }
 CHART_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc\.[1-9][0-9]*)?\Z")
 CHART_NAME = re.compile(r"[a-z][a-z0-9-]*\Z")
@@ -60,6 +62,7 @@ def read_inventory(path: Path, tag: str) -> dict:
                 or not isinstance(source, str)):
             raise DraftError(f"invalid or duplicate chart in {path}")
         charts[chart] = {"version": release, "source": source}
+    charts["osac"] = {"version": version, "source": OSAC_CHART_REGISTRY}
     return {"tag": tag, "sha256": hashlib.sha256(raw).hexdigest(), "charts": charts}
 
 
@@ -87,6 +90,8 @@ def net_package_paths(repo: Path, baseline: str, target: str, paths: list[str]) 
 
 
 def chart_for_path(path: str) -> str | None:
+    if path.startswith("osac-installer/charts/"):
+        return "osac"
     parts = path.split("/")
     chart = COMPONENT_CHARTS.get(parts[0])
     if chart and parts[1:3] == ["charts", "operator-crds"]:
@@ -176,6 +181,38 @@ def read_pr_notes(data: dict, github_repo: str) -> dict[int, dict]:
     return notes
 
 
+def read_pr_context(data: dict, github_repo: str) -> dict[int, dict]:
+    """Read an offline PR title/body snapshot as non-gating classifier context."""
+    if data.get("github_repo") != github_repo or not isinstance(data.get("prs"), dict):
+        raise DraftError("PR context requires the audit github_repo and a prs object keyed by PR number")
+    context = {}
+    for key, value in data["prs"].items():
+        if not re.fullmatch(r"[1-9][0-9]*", key) or not isinstance(value, dict):
+            raise DraftError("PR context keys must be positive PR numbers with object values")
+        title = value.get("title", "")
+        description = value.get("description", value.get("body", ""))
+        if (not isinstance(title, str) or not isinstance(description, str)
+                or len(title) > 500 or len(description) > 20_000):
+            raise DraftError("PR context titles must be under 500 chars and descriptions under 20000 chars")
+        context[int(key)] = {"title": " ".join(title.split()), "description": description}
+    return context
+
+
+def git_only_evidence(entry: dict, audit: dict, repo: Path | None, inventories: dict | None,
+                      pr_context: dict[int, dict]) -> dict:
+    context = pr_context.get(entry.get("pr"), {}) if isinstance(entry.get("pr"), int) else {}
+    evidence = analyze_entry(repo, audit["previous"], audit["current"],
+                             {**entry, "pr_context": context,
+                              "author_notes": entry.get("release_notes", [])})
+    if evidence.get("status") != "candidate":
+        return evidence
+    delivery = None
+    if inventories is not None:
+        delivery_entry = {**entry, "surviving_paths": evidence.get("delivery_paths", [])}
+        delivery = package_evidence(delivery_entry, inventories, repo)
+    return attach_delivery(evidence, delivery)
+
+
 def jira_kind(jira: dict | None) -> str | None:
     return {"feature": "feature", "feature request": "feature", "bug": "fix"}.get(
         (jira or {}).get("issue_type", "").casefold(),
@@ -231,6 +268,30 @@ def suggestion(entries: list[dict], jira: dict | None, grouping_reason: str) -> 
             "reasons": list(dict.fromkeys(reasons)), "title_based": title_based}
 
 
+def git_only_suggestion(entry: dict) -> dict:
+    evidence = entry.get("git_only", {})
+    status = evidence.get("status")
+    context = evidence.get("context", {})
+    pr_context = context.get("pr_context") or {}
+    author_notes = entry.get("author_notes", [])
+    contextual_title = next((note.get("title") for note in author_notes
+                             if isinstance(note.get("title"), str) and note["title"].strip()), None)
+    contextual_title = contextual_title or (pr_context.get("title") if isinstance(pr_context, dict) else None)
+    if not contextual_title and author_notes:
+        contextual_title = author_notes[0].get("title")
+    contextual_title = contextual_title or entry["title"]
+    if status == "excluded":
+        return {"kind": "exclude", "title": contextual_title, "reasons": evidence.get("reasons", [])}
+    if status == "feature":
+        return {"kind": "feature", "title": contextual_title,
+                "capability_title": evidence.get("capability_title") or evidence.get("title"),
+                "capability_id": evidence.get("capability_id"),
+                "reasons": evidence.get("reasons", [])}
+    return {"kind": "needs_review", "title": contextual_title,
+            "capability_id": evidence.get("capability_id"),
+            "reasons": evidence.get("reasons") or ["Code behavior or release evidence is incomplete."]}
+
+
 def markdown_text(value: str) -> str:
     text = html.escape(" ".join(value.split()), quote=False)
     return re.sub(r"([\\\x60*_[\]])", r"\\\1", text)
@@ -238,8 +299,24 @@ def markdown_text(value: str) -> str:
 
 def draft_rows(groups: list[dict]) -> dict[str, list[tuple[dict, list[dict], dict]]]:
     rows = {kind: [] for kind in ("feature", "fix", "needs_review")}
+    git_features: dict[str, tuple[dict, list[dict], dict]] = {}
     for group in groups:
         entries_by_decision = []
+        if group.get("git_only_mode") and not group.get("decision"):
+            for entry in group["entries"]:
+                row = git_only_suggestion(entry)
+                if row["kind"] == "exclude":
+                    continue
+                if row["kind"] == "feature" and row.get("capability_id"):
+                    capability = row["capability_id"]
+                    if capability not in git_features:
+                        git_features[capability] = (row, [], group)
+                    feature_row, feature_entries, feature_group = git_features[capability]
+                    feature_entries.append(entry)
+                    git_features[capability] = (feature_row, feature_entries, feature_group)
+                else:
+                    rows[row["kind"]].append((row, [entry], group))
+            continue
         group_kind = jira_kind(group["jira"])
         if decision := group.get("decision"):
             entries_by_decision.append((decision, group["entries"]))
@@ -267,7 +344,40 @@ def draft_rows(groups: list[dict]) -> dict[str, list[tuple[dict, list[dict], dic
         for row, entries in entries_by_decision:
             if row["kind"] != "exclude":
                 rows[row["kind"]].append((row, entries, group))
+    for capability in sorted(git_features):
+        row, entries, group = git_features[capability]
+        entries.sort(key=lambda entry: (entry.get("pr") or 0, entry["entry_id"]))
+        titles = sorted({entry.get("git_only", {}).get("capability_title")
+                         or entry.get("git_only", {}).get("title")
+                         or entry["title"] for entry in entries}, key=str.casefold)
+        row["title"] = (titles[0] if len(entries) > 1 else git_only_suggestion(entries[0])["title"])
+        rows["feature"].append((row, entries, group))
     return rows
+
+
+def git_only_details(entry: dict) -> list[str]:
+    evidence = entry.get("git_only", {})
+    lines = []
+    for reason in evidence.get("reasons", []):
+        lines.append(f"  - Needs review: {markdown_text(reason)}")
+    for surface in evidence.get("code_evidence", []):
+        path = markdown_text(surface.get("file", "unknown file"))
+        symbol = markdown_text(surface.get("symbol", "unknown symbol"))
+        lines.append(f"  - Code evidence: `{path}` · `{symbol}` ({markdown_text(surface.get('surface', 'code'))})")
+        lines.append(f"    - Before: {markdown_text(surface.get('before', ''))}")
+        lines.append(f"    - After: {markdown_text(surface.get('after', ''))}")
+    delivery = evidence.get("delivery")
+    if isinstance(delivery, dict):
+        included = []
+        for chart in delivery.get("charts", []):
+            if chart.get("result") != TARGET_ONLY:
+                continue
+            before = (chart.get("baseline") or {}).get("version", "unknown")
+            after = (chart.get("target") or {}).get("version", "unknown")
+            included.append(f"{chart.get('chart')}: {before} → {after} component source")
+        for detail in sorted(included):
+            lines.append(f"  - Release evidence: {markdown_text(detail)}")
+    return lines
 
 
 def entry_links(entry: dict, github_repo: str, include_jira: bool) -> list[str]:
@@ -298,7 +408,15 @@ def markdown(report: dict, github_repo: str) -> str:
         if not rows[kind]:
             lines.extend(["None.", ""])
             continue
-        section = sorted(rows[kind], key=lambda item: (item[0].get("title") or item[1][0]["title"]).casefold())
+        if jira_source == "none":
+            section = sorted(rows[kind], key=lambda item: (
+                (item[0].get("title") or item[1][0]["title"]).casefold(),
+                item[0].get("capability_id", ""),
+                tuple(sorted(entry.get("pr") or 0 for entry in item[1])),
+                tuple(sorted(entry["entry_id"] for entry in item[1])),
+            ))
+        else:
+            section = sorted(rows[kind], key=lambda item: (item[0].get("title") or item[1][0]["title"]).casefold())
         for row, entries, group in section:
             title = markdown_text(display_title(row.get("title") or entries[0]["title"]))
             jira = group["jira"]
@@ -312,11 +430,15 @@ def markdown(report: dict, github_repo: str) -> str:
                     if refs:
                         related_title += f" ({', '.join(refs)})"
                     lines.append(f"- {related_title}")
+                    if group.get("git_only_mode"):
+                        lines.extend(git_only_details(entry))
                 lines.append("")
             else:
                 entry = entries[0]
                 refs = entry_links(entry, github_repo, include_jira)
                 source = f" ({', '.join(refs)})" if refs else ""
                 lines.append(f"- {title}{source}")
+                if group.get("git_only_mode"):
+                    lines.extend(git_only_details(entry))
         lines.append("")
     return "\n".join(lines)

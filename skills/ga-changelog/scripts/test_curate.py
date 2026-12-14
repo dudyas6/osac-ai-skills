@@ -19,6 +19,7 @@ from unittest.mock import patch
 import curate
 import draft
 import generate
+import git_features
 
 
 SCRIPT = Path(__file__).with_name("curate.py")
@@ -88,6 +89,8 @@ class CurateCliTest(unittest.TestCase):
             {"key": "OSAC-1", "url": "https://redhat.atlassian.net/browse/OSAC-1"}
         ])
         self.assertNotIn("decision", data["groups"][0])
+        self.assertNotIn("git_only_mode", data["groups"][0])
+        self.assertNotIn("git_only", data["groups"][0]["entries"][0])
         self.assertEqual(data["review_status"], "review candidates; no automatic approval")
         approved = self.run_cli(decisions=self.decision_record())
         self.assertEqual(approved.returncode, 0, approved.stderr)
@@ -234,9 +237,9 @@ class CurateCliTest(unittest.TestCase):
         without = self.run_cli(audit, with_jira=False, extra=args)
         self.assertEqual(without.returncode, 0, without.stderr)
         self.assertIn("## Features (0)", without.stdout)
-        self.assertIn("## Fixes (1)", without.stdout)
+        self.assertIn("## Fixes (0)", without.stdout)
         self.assertIn("Restore VM status ([#202]", without.stdout)
-        self.assertIn("## Needs review (1)", without.stdout)
+        self.assertIn("## Needs review (2)", without.stdout)
         self.assertNotIn("atlassian.net", without.stdout)
         with_jira = self.run_cli(audit, jira, extra=args)
         self.assertEqual(with_jira.returncode, 0, with_jira.stderr)
@@ -245,9 +248,9 @@ class CurateCliTest(unittest.TestCase):
         self.assertIn("## Needs review (0)", with_jira.stdout)
         jira["issues"][2]["issue_type"] = "Feature"
         conflicting = self.run_cli(audit, jira, extra=args)
-        self.assertIn("Author release note and Jira issue type disagree", conflicting.stdout)
+        self.assertIn("## Features (2)", conflicting.stdout)
 
-    def test_feature_heading_keeps_related_changes_and_marks_only_the_uncertain_item(self) -> None:
+    def test_feature_heading_keeps_related_changes_in_jira_mode(self) -> None:
         audit = copy.deepcopy(self.audit_data)
         audit["included"][0]["pr"] = 101
         audit["included"][1].update(pr=202, review="Overlapping edits need impact review")
@@ -266,7 +269,7 @@ class CurateCliTest(unittest.TestCase):
         feature = result.stdout.split("### Shared display title ([OSAC-10]", 1)[1].split("\n### ", 1)[0]
         self.assertIn("Feature code ([#101]", feature)
         self.assertIn("Bug fix ([#202]", feature)
-        self.assertIn("**Needs review** — Overlapping edits need impact review", feature)
+        self.assertNotIn("**Needs review**", feature)
         self.assertNotIn("#303", feature)
         self.assertIn("### Shared display title ([OSAC-3]", result.stdout)
         self.assertIn("## Needs review (0)", result.stdout)
@@ -479,6 +482,239 @@ class CurateCliTest(unittest.TestCase):
             curate.open_jira(request)
         self.assertIs(build.call_args.args[0], curate.NoJiraRedirect)
         build.return_value.open.assert_called_once_with(request, timeout=20)
+
+
+class GitOnlyClassificationTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name) / "source"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.ui = "osac-ui/libs/ui-components/src/"
+        self.cli = "fulfillment-service/internal/cmd/cli/"
+        self.mcp = "fulfillment-service/internal/cmd/service/start/mcpserver/"
+        self.write({
+            self.cli + "root_cmd.go": "package cli\nfunc root() {}\n",
+            self.mcp + "start_mcp_server_cmd.go": "package mcpserver\nfunc register(registry any) {}\n",
+            self.ui + "pages/ClusterRoutes.tsx": (
+                "import ClusterDetailsPage from '@osac/ui-components/components/ClusterDetailsPage';\n"
+                "export const route = <Route path=':id' element={<ClusterDetailsPage />} />;\n"
+            ),
+            self.ui + "components/ClusterDetailsPage.tsx": (
+                "export default function ClusterDetailsPage() { return <section />; }\n"
+            ),
+        })
+        self.git("add", "--all")
+        self.git("commit", "-m", "fixture baseline")
+        self.baseline_sha = self.git("rev-parse", "HEAD")
+        for tag in ("osac/v0.4.0", "fulfillment-service/v0.4.0", "osac-ui/v0.4.0"):
+            self.git("tag", tag)
+
+    def git(self, *args: str) -> str:
+        result = subprocess.run(["git", *args], cwd=self.repo, text=True,
+                                capture_output=True, check=False)
+        if result.returncode:
+            raise AssertionError(result.stderr)
+        return result.stdout.strip()
+
+    def write(self, files: dict[str, str]) -> None:
+        for name, content in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+
+    def commit(self, title: str, files: dict[str, str]) -> str:
+        self.write(files)
+        self.git("add", "--all")
+        self.git("commit", "-m", title)
+        return self.git("rev-parse", "HEAD")
+
+    def make_audit(self) -> tuple[dict, dict[int, dict]]:
+        service = "github.com/osac-project/osac/fulfillment-service/internal/cmd/cli/"
+        entries = []
+        entries.append({
+            "pr": 1985, "title": "Rotate service-account credentials",
+            "sha": self.commit("Rotate service-account credentials", {
+                self.cli + "root_cmd.go": (
+                    "package cli\nimport (\n\t\"" + service + "regenerate\"\n)\n"
+                    "func root() { result.AddCommand(regenerate.Cmd()) }\n"
+                ),
+                self.cli + "regenerate/regenerate_cmd.go": (
+                    "package regenerate\n"
+                    "func Cmd() *cobra.Command { return &cobra.Command{Use: \"regenerate\", RunE: run} }\n"
+                    "func run() { client := NewServiceAccountsClient(); client.RegenerateSecret() }\n"
+                ),
+            }),
+            "surviving_paths": [self.cli + "root_cmd.go", self.cli + "regenerate/regenerate_cmd.go"],
+        })
+        entries.append({
+            "pr": 1913, "title": "Restart a VM or change its power state",
+            "sha": self.commit("Restart a VM or change its power state", {
+                self.mcp + "start_mcp_server_cmd.go": (
+                    "package mcpserver\n"
+                    "func register(registry any) {\n"
+                    " registerWriteTool(registry, &mcp.Tool{Name: \"restart_compute_instance\", Title: \"Restart VM\"}, handleRestart())\n"
+                    " registerWriteTool(registry, &mcp.Tool{Name: \"set_compute_instance_power\", Title: \"Set VM power\"}, handlePower())\n"
+                    "}\n"
+                ),
+                self.mcp + "tool_compute_instances.go": (
+                    "package mcpserver\nfunc handleRestart() {}\nfunc handlePower() {}\n"
+                ),
+            }),
+            "surviving_paths": [self.mcp + "start_mcp_server_cmd.go",
+                                self.mcp + "tool_compute_instances.go"],
+        })
+        entries.append({
+            "pr": 2202, "title": "Choose a cluster upgrade from its details",
+            "sha": self.commit("Choose a cluster upgrade from its details", {
+                self.ui + "components/ClusterDetailsPage.tsx": (
+                    "import UpgradeControl from './UpgradeControl';\n"
+                    "export default function ClusterDetailsPage() { return <UpgradeControl />; }\n"
+                ),
+                self.ui + "components/UpgradeControl.tsx": (
+                    "import { useState } from 'react';\n"
+                    "import { Button } from '@patternfly/react-core';\n"
+                    "import UpgradeDialog from './UpgradeDialog';\n"
+                    "import { t } from '@osac/types';\n"
+                    "export default function UpgradeControl() {\n"
+                    " const [openUpgrade, setOpenUpgrade] = useState(false);\n"
+                    " return <>{<Button onClick={() => setOpenUpgrade(true)}>{t('Upgrade cluster')}</Button>}\n"
+                    " {openUpgrade && <UpgradeDialog />}</>;\n}\n"
+                ),
+                self.ui + "components/UpgradeDialog.tsx": (
+                    "import { useUpdateResource } from '../api/use-resource';\n"
+                    "const updateCluster = useUpdateResource(Clusters);\n"
+                    "const request = { updateMask: { paths: ['spec.version'] } };\n"
+                ),
+            }),
+            "surviving_paths": [self.ui + "components/ClusterDetailsPage.tsx",
+                                self.ui + "components/UpgradeControl.tsx",
+                                self.ui + "components/UpgradeDialog.tsx"],
+        })
+        entries.append({
+            "pr": 2627, "title": "Upgrade a cluster from the CLI",
+            "sha": self.commit("Upgrade a cluster from the CLI", {
+                self.cli + "root_cmd.go": (
+                    "package cli\nimport (\n\t\"" + service + "regenerate\"\n"
+                    "\t\"" + service + "upgrade\"\n)\n"
+                    "func root() { result.AddCommand(regenerate.Cmd()); result.AddCommand(upgrade.Cmd()) }\n"
+                ),
+                self.cli + "upgrade/upgrade.go": (
+                    "package upgrade\n"
+                    "func Cmd() *cobra.Command { result := &cobra.Command{Use: \"upgrade\"}; result.AddCommand(clusterCmd()); return result }\n"
+                ),
+                self.cli + "upgrade/cluster.go": (
+                    "package upgrade\n"
+                    "func clusterCmd() *cobra.Command { return &cobra.Command{Use: \"cluster ID\", RunE: run} }\n"
+                    "func run() { client := NewClustersClient(); client.Update(ClustersUpdateRequest{Paths: []string{\"spec.version\"}}) }\n"
+                ),
+            }),
+            "surviving_paths": [self.cli + "root_cmd.go", self.cli + "upgrade/upgrade.go",
+                                self.cli + "upgrade/cluster.go"],
+        })
+        fixtures = {
+            2180: ("Wait for a resource status", self.cli + "wait/wait.go",
+                  "package wait\nfunc Wait() {}\n"),
+            2498: ("Keep transaction state in the DAO", "fulfillment-service/internal/database/dao/generic_dao.go",
+                  "package dao\nfunc Update() {}\n"),
+            2319: ("Cover a disabled deployment mode", "osac-aap/.ansible-lint.yml", "skip_list: []\n"),
+            2644: ("Repair Copr release builds", "fulfillment-service/.copr/srpm.sh", "#!/bin/sh\n"),
+        }
+        for pr, (title, path, content) in fixtures.items():
+            entries.append({"pr": pr, "title": title, "sha": self.commit(title, {path: content}),
+                            "surviving_paths": [path]})
+        self.target_sha = self.git("rev-parse", "HEAD")
+        for tag in ("osac/v0.5.0-rc.1", "fulfillment-service/v0.5.0-rc.1", "osac-ui/v0.5.0-rc.1"):
+            self.git("tag", tag)
+        audit = {
+            "previous": "osac/v0.4.0", "previous_sha": self.baseline_sha,
+            "current": "osac/v0.5.0-rc.1", "current_sha": self.target_sha,
+            "github_repo": "osac-project/osac", "included": [
+                {"entry_id": "commit:" + row["sha"], "title": row["title"], "sha": row["sha"],
+                 "pr": row["pr"], "issue_keys": [], "release_notes": [],
+                 "surviving_paths": row["surviving_paths"]} for row in entries
+            ],
+        }
+        inventories = {"baseline": {"charts": {
+            name: {"version": "0.4.0", "source": draft.OSAC_CHART_REGISTRY}
+            for name in ("fulfillment-service", "osac-ui")}},
+            "target": {"charts": {
+                name: {"version": "0.5.0-rc.1", "source": draft.OSAC_CHART_REGISTRY}
+                for name in ("fulfillment-service", "osac-ui")}}}
+        return audit, inventories
+
+    def test_release_fixtures_surface_and_group_only_verified_features(self) -> None:
+        audit, inventories = self.make_audit()
+        groups = curate.group_audit(audit, None, {}, inventories, self.repo)
+        entries = {entry["pr"]: entry for group in groups for entry in group["entries"]}
+        for pr in (1985, 1913, 2202, 2627):
+            self.assertEqual(entries[pr]["git_only"]["status"], "feature", pr)
+            self.assertTrue(entries[pr]["git_only"]["code_evidence"], pr)
+            self.assertFalse(entries[pr]["git_only"]["context"]["release_notes"], pr)
+        self.assertEqual(entries[1985]["git_only"]["code_evidence"][0]["surface"],
+                         "registered CLI command")
+        self.assertEqual(entries[1913]["git_only"]["code_evidence"][0]["surface"],
+                         "registered MCP tool")
+        self.assertEqual(entries[2202]["git_only"]["code_evidence"][0]["surface"],
+                         "routed UI action")
+        self.assertEqual(entries[2627]["git_only"]["code_evidence"][0]["surface"],
+                         "registered CLI command")
+        for pr in (2180, 2498, 2319, 2644):
+            self.assertEqual(entries[pr]["git_only"]["status"], "excluded", pr)
+
+        rows = draft.draft_rows(groups)
+        self.assertEqual({kind: len(value) for kind, value in rows.items()},
+                         {"feature": 3, "fix": 0, "needs_review": 0})
+        feature_prs = {
+            row["capability_id"]: sorted(entry["pr"] for entry in group_entries)
+            for row, group_entries, _group in rows["feature"]
+        }
+        self.assertEqual(feature_prs["api:ServiceAccount.RegenerateSecret"], [1985])
+        self.assertEqual(feature_prs["mcp:tools:restart_compute_instance+set_compute_instance_power"], [1913])
+        self.assertEqual(feature_prs["api:Cluster.spec.version"], [2202, 2627])
+        rendered = draft.markdown({"provisional": True, "previous": audit["previous"],
+                                   "current": audit["current"], "jira_source": "none",
+                                   "groups": groups}, "osac-project/osac")
+        self.assertIn("## Features (3)", rendered)
+        self.assertIn("Code evidence:", rendered)
+        self.assertIn("Before:", rendered)
+        self.assertIn("After:", rendered)
+        self.assertIn("Release evidence:", rendered)
+        for pr in (2180, 2498, 2319, 2644):
+            self.assertNotIn(f"#{pr}", rendered)
+        replay = curate.group_audit(audit, None, {}, inventories, self.repo)
+        self.assertEqual(rendered, draft.markdown({"provisional": True, "previous": audit["previous"],
+                                                   "current": audit["current"], "jira_source": "none",
+                                                   "groups": replay}, "osac-project/osac"))
+
+    def test_missing_delivery_evidence_stays_needs_review(self) -> None:
+        audit, _inventories = self.make_audit()
+        entry = audit["included"][0]
+        code = git_features.analyze_entry(self.repo, audit["previous"], audit["current"], entry)
+        result = git_features.attach_delivery(code, None)
+        self.assertEqual(result["status"], "needs_review")
+        self.assertTrue(any("No baseline/target package inventory was supplied" in reason
+                            for reason in result["reasons"]))
+
+    def test_installer_setting_needs_schema_and_runtime_consumer(self) -> None:
+        schema = "osac-installer/charts/osac/values.schema.json"
+        consumer = "osac-installer/charts/osac/templates/setting.yaml"
+        before = {schema: '{"type":"object","properties":{"global":{"type":"object","properties":{}}}}'}
+        after = {
+            schema: ('{"type":"object","properties":{"global":{"type":"object","properties":'
+                     '{"featureFlag":{"type":"boolean"}}}}}'),
+            consumer: "enabled: {{ .Values.global.featureFlag }}\n",
+        }
+        evidence = git_features._installer_surfaces(before, after, {schema})
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]["symbol"], "global.featureFlag")
+        self.assertEqual(evidence[0]["consumer_file"], consumer)
+        self.assertIsNone(evidence[0]["evidence_gap"])
+        evidence = git_features._installer_surfaces(before, {schema: after[schema]}, {schema})
+        self.assertIn("No template or runtime consumer", evidence[0]["evidence_gap"])
 
 
 if __name__ == "__main__":

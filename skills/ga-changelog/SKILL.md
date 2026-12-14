@@ -4,7 +4,7 @@ description: >-
   Draft OSAC GA changes or provisional cumulative RC previews from exact local
   release tags, with optional Jira and package evidence for release-note review.
 metadata:
-  version: "4.2.0"
+  version: "4.3.0"
 ---
 
 # OSAC release change drafts
@@ -142,7 +142,47 @@ package versions, and uncertain attribution remain in the JSON review data.
 This comparison provides package and Git evidence. Runtime behavior and
 default enablement require separate review.
 
-The preferred author signal is a commit trailer such as
+### Git-only code-first classification
+
+When neither `--jira` nor `--jira-live` is supplied, the curator uses a
+separate offline classifier. It starts from the net diff between the two
+release tags, then checks whether each surviving entry commit changes a
+reachable product surface. A shared registration file is attributed to the
+entry commit that changed it, rather than crediting every nearby PR with all
+commands or tools in that file.
+
+The checks look for a registered CLI command with an executable handler, a
+routed UI action connected to a state-changing dialog or mutation, an MCP tool
+registered with a reachable handler, a public API operation with a registered
+implementation, or a chart setting declared in schema and read by a runtime
+template. A label, handler definition, or schema field alone is insufficient.
+The report records the code file or symbol and its before/after behavior.
+
+Code evidence and release delivery are separate checks. When package
+inventories and `--repo` are supplied, the curator verifies that the relevant
+source change is absent from the baseline component tag and present in the
+target component tag, with the audited paths changed between those tags.
+Missing or conflicting surface or package evidence stays in **Needs review**
+with the missing evidence named. Confirmed internal-only, test-only, and
+CI/build-only entries are omitted from product notes. Mixed entries are
+inspected for runtime behavior.
+
+Git-only features group by a shared code-derived capability ID, such as
+`api:Cluster.spec.version`. Related PRs appear under one capability heading;
+their PR links remain as supporting evidence. Titles, descriptions, and
+landed `Release-Note` trailers can inform display wording, but none is required
+to discover a feature or determine its classification. To provide PR text
+without network access, pass an optional local JSON snapshot:
+
+```json
+{"github_repo":"osac-project/osac","prs":{"123":{"title":"Upgrade clusters from the CLI","description":"Adds the command and its update operation."}}}
+```
+
+Use it with `--pr-context /path/to/pr-context.json`. The Git-only classifier
+never fetches Jira or GitHub data. Passing a Jira snapshot or `--jira-live`
+continues to use the existing Jira curation path and output.
+
+In Jira mode, the preferred author signal is a commit trailer such as
 `Release-Note: Feature | Add the VM console` or
 `Release-Note: Fix | Restore VM status`. To supply explicit PR author wording
 offline, use `--pr-notes` with
