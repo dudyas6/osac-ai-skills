@@ -116,6 +116,33 @@ class ChangelogCliTest(unittest.TestCase):
         self.assertIsNone(entry["pr"])
         self.assertEqual(entry["issue_keys"], [])
 
+    def test_reverted_code_with_surviving_guidance_does_not_reach_the_draft(self) -> None:
+        path = "osac-operator/src/settings.go"
+        self.commit({path: "before\n"}, "Baseline")
+        self.tag("0.4.0")
+        mixed = self.commit({path: "after\n", "osac-operator/AGENTS.md": "Internal guidance\n"},
+                            "Change code and guidance (#9)")
+        self.commit({path: "before\n"}, "Revert code only")
+        self.tag("0.4.1")
+        audit = self.audit()
+        self.assertEqual(audit["included"], [])
+        self.assertIn(mixed, [entry["sha"] for entry in audit["excluded"]])
+
+    def test_author_note_and_portable_audit_identity(self) -> None:
+        self.commit({"proto/base.proto": "base\n"}, "Baseline")
+        self.tag("0.4.0")
+        self.commit({"proto/new.proto": "new\n"},
+                    "Add API (#9)\n\nRelease-Note: Feature | Add the networking API")
+        self.tag("0.4.1")
+        audit = self.audit()
+        self.assertEqual(audit["included"][0]["release_notes"], [
+            {"kind": "feature", "title": "Add the networking API"},
+        ])
+        relocated = {**audit, "repository": "/another/machine/osac"}
+        self.assertEqual(generate.audit_fingerprint(relocated), audit["audit_fingerprint"])
+        relocated["current_sha"] = "f" * 40
+        self.assertNotEqual(generate.audit_fingerprint(relocated), audit["audit_fingerprint"])
+
     def test_github_repo_is_validated_before_render_and_fingerprinting(self) -> None:
         self.commit({"proto/base.proto": "base\n"}, "Base")
         self.tag("0.4.0")
@@ -155,7 +182,7 @@ class ChangelogCliTest(unittest.TestCase):
         self.tag("0.5.0-rc.1")
         preview = self.audit("--mode", "preview", "--range", "0.4.0..0.5.0-rc.1")
         self.assertEqual(preview["mode"], "preview")
-        self.assertEqual(preview["audit_version"], 1)
+        self.assertEqual(preview["audit_version"], 2)
         self.assertTrue(preview["provisional"])
         self.assertEqual(preview["audit_fingerprint"], generate.audit_fingerprint(preview))
         self.assertEqual(preview["repository"], str(self.repo.resolve()))

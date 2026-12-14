@@ -32,6 +32,7 @@ ISSUE_PREFIX_RE = re.compile(r"\A(?:OSAC-[1-9][0-9]*(?:,\s*OSAC-[1-9][0-9]*)*):\
 ISSUE_KEY_RE = re.compile(r"\bOSAC-[1-9][0-9]*\b", re.I)
 GITHUB_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 NO_ISSUE_PREFIX_RE = re.compile(r"\ANO-ISSUE:\s*", re.I)
+RELEASE_NOTE_RE = re.compile(r"(feature|fix)[ \t]*\|[ \t]*([^\r\n\x1f]+)", re.I)
 
 AREA_NAMES = {
     "bare-metal-fulfillment-operator": "Bare metal fulfillment",
@@ -328,6 +329,7 @@ def internal_path(path: str, parts: list[str]) -> bool:
         or path in INTERNAL_FILES
         or any(part.lower() in INTERNAL_SEGMENTS for part in parts[1:-1])
         or filename == "Makefile"
+        or lower in {"agents.md", "claude.md", "gemini.md", "copilot-instructions.md"}
         or any(fnmatch.fnmatchcase(filename, pattern) for pattern in INTERNAL_CONFIG_PATTERNS)
         or path.startswith("osac-installer/scripts/test-")
         or lower.endswith((".buf.gen.yaml", ".test.ts", ".test.tsx", ".spec.ts",
@@ -1133,20 +1135,28 @@ def collect(repo: Path, previous: str, current: str,
     load_tree(repo, new_ref)
     history = git_bytes(
         repo, "-c", "log.showSignature=false", "log", "--first-parent", "--reverse",
-        "-z", "--format=%H%x00%P%x00%s", f"{old_ref}..{new_ref}"
+        "-z", "--format=%H%x00%P%x00%s%x00%(trailers:key=Release-Note,valueonly,separator=%x1f)",
+        f"{old_ref}..{new_ref}",
     )
     included: list[dict] = []
     excluded: list[dict] = []
     attributed_paths: set[str] = set()
     metadata: list[tuple[str, str, str | None]] = []
+    release_notes: dict[str, list[dict[str, str]]] = {}
     fields = history.split(b"\0")
-    if fields[-1] or len(fields) % 3 != 1:
+    if fields[-1] or len(fields) % 4 != 1:
         raise ChangelogError("cannot parse NUL-delimited Git history")
-    for raw_sha, raw_parents, raw_subject in zip(fields[0::3], fields[1::3], fields[2::3]):
+    for raw_sha, raw_parents, raw_subject, raw_notes in zip(
+        fields[0::4], fields[1::4], fields[2::4], fields[3::4]
+    ):
         sha, subject = raw_sha.decode("ascii"), raw_subject.decode("utf-8", "replace")
         parents = raw_parents.decode("ascii").split()
         parent = parents[0] if parents else None
         metadata.append((sha, subject, parent))
+        for note in raw_notes.decode("utf-8", "replace").split("\x1f"):
+            match = RELEASE_NOTE_RE.fullmatch(note.strip())
+            if match and (title := match[2].strip()):
+                release_notes.setdefault(sha, []).append({"kind": match[1].lower(), "title": title})
     paths_by_commit = batched_changed_paths(repo, metadata)
     commits = [(sha, subject, parent, paths_by_commit[sha])
                for sha, subject, parent in metadata]
@@ -1177,6 +1187,8 @@ def collect(repo: Path, previous: str, current: str,
             "sha": sha, "title": title, "pr": pr, "paths": paths,
             "issue_keys": sorted({match.group().upper() for match in ISSUE_KEY_RE.finditer(subject)}),
         }
+        if sha in release_notes:
+            entry["release_notes"] = release_notes[sha]
         if not reason:
             product_paths = [path for path in paths if candidate_area(path)]
             decisions = [
@@ -1304,13 +1316,19 @@ def markdown(
     return "\n".join(lines)
 
 
+def fingerprint(value: object) -> str:
+    canonical = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def audit_fingerprint(audit: dict) -> str:
-    """Bind review decisions to the complete, deterministic local audit."""
+    """Bind decisions to audit contents with a portable v2 identity."""
     if "github_repo" in audit:
         validate_github_repo(audit["github_repo"])
     payload = {key: value for key, value in audit.items() if key != "audit_fingerprint"}
-    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if audit.get("audit_version") == 2:
+        payload.pop("repository", None)
+    return fingerprint(payload)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1373,7 +1391,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             reconciliation = None
         audit = {
-                        "audit_version": 1,
+                        "audit_version": 2,
                         "repository": repository,
                         "github_repo": args.github_repo,
                         "mode": args.mode,

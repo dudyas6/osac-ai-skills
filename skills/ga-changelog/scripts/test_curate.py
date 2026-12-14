@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import curate
+import draft
 import generate
 
 
@@ -54,21 +55,25 @@ class CurateCliTest(unittest.TestCase):
         return path
 
     def run_cli(self, audit: dict | None = None, jira: dict | None = None,
-                decisions: dict | None = None) -> subprocess.CompletedProcess[str]:
+                decisions: dict | None = None, *, with_jira: bool = True,
+                extra: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
         audit_data = self.audit_data if audit is None else audit
         jira_data = self.jira if jira is None else jira
-        command = [sys.executable, str(SCRIPT), "--audit", str(self.write("audit.json", audit_data)),
-                   "--jira", str(self.write("jira.json", jira_data))]
+        command = [sys.executable, str(SCRIPT), "--audit", str(self.write("audit.json", audit_data)), *extra]
+        if with_jira:
+            command.extend(("--jira", str(self.write("jira.json", jira_data))))
         if decisions is not None:
             command.extend(("--decisions", str(self.write("decisions.json", decisions))))
         return subprocess.run(command, text=True, capture_output=True, check=False)
 
     def decision_record(self) -> dict:
+        group = json.loads(self.run_cli().stdout)["groups"][0]
         return {key: self.audit_data[key] for key in
                 ("mode", "previous", "previous_sha", "current", "current_sha", "audit_fingerprint") } | {
             "reviewer": "Release reviewer", "decisions": [
                 {"id": "group:OSAC-10", "entry_ids": [self.audit_data["included"][0]["entry_id"]],
-                 "kind": "feature", "title": "A reviewed feature"}
+                 "kind": "feature", "title": "A reviewed feature",
+                 "evidence_fingerprint": group["evidence_fingerprint"]}
             ]}
 
     def test_groups_are_candidates_and_decisions_are_explicit(self) -> None:
@@ -77,6 +82,11 @@ class CurateCliTest(unittest.TestCase):
         data = json.loads(result.stdout)
         self.assertEqual([group["group_id"] for group in data["groups"]],
                          ["group:OSAC-10", "group:OSAC-2"])
+        self.assertEqual(data["groups"][0]["jira"]["url"],
+                         "https://redhat.atlassian.net/browse/OSAC-10")
+        self.assertEqual(data["groups"][0]["entries"][0]["jira_refs"], [
+            {"key": "OSAC-1", "url": "https://redhat.atlassian.net/browse/OSAC-1"}
+        ])
         self.assertNotIn("decision", data["groups"][0])
         self.assertEqual(data["review_status"], "review candidates; no automatic approval")
         approved = self.run_cli(decisions=self.decision_record())
@@ -112,7 +122,7 @@ class CurateCliTest(unittest.TestCase):
 
     def test_missing_conflicting_and_cyclic_links_need_review(self) -> None:
         audit = copy.deepcopy(self.audit_data)
-        audit["included"][0]["issue_keys"] = ["OSAC-1", "OSAC-2"]
+        audit["included"][0]["issue_keys"] = ["OSAC-2", "OSAC-1", "OSAC-2"]
         audit["included"][1]["issue_keys"] = ["OSAC-3"]
         jira = copy.deepcopy(self.jira)
         jira["issues"].extend([
@@ -126,6 +136,11 @@ class CurateCliTest(unittest.TestCase):
         self.assertTrue(all(group["label"] == "Needs review" for group in groups))
         self.assertTrue(any("conflicting" in group["reason"] for group in groups))
         self.assertTrue(any("cyclic" in group["reason"] for group in groups))
+        self.assertIsNone(groups[0]["jira"])
+        self.assertEqual(groups[0]["entries"][0]["jira_refs"], [
+            {"key": "OSAC-1", "url": "https://redhat.atlassian.net/browse/OSAC-1"},
+            {"key": "OSAC-2", "url": "https://redhat.atlassian.net/browse/OSAC-2"},
+        ])
         jira["issues"] = [row for row in jira["issues"] if row["key"] != "OSAC-4"]
         missing = self.run_cli(audit, jira)
         self.assertIn("missing Jira issue", missing.stdout)
@@ -163,6 +178,7 @@ class CurateCliTest(unittest.TestCase):
                       if group["group_id"] == "needs-review:" + audit["included"][0]["entry_id"])
         self.assertEqual(review["label"], "Needs review")
         self.assertIn("no Jira link", review["reason"])
+        self.assertEqual(review["entries"][0]["jira_refs"], [])
 
     def test_task_without_feature_and_conflicting_parent_links_need_review(self) -> None:
         jira = copy.deepcopy(self.jira)
@@ -184,11 +200,133 @@ class CurateCliTest(unittest.TestCase):
         decisions["decisions"][0]["entry_ids"] = sorted(
             entry["entry_id"] for entry in self.audit_data["included"]
         )
+        changed_group = json.loads(self.run_cli(jira=changed_jira).stdout)["groups"][0]
+        decisions["decisions"][0]["evidence_fingerprint"] = changed_group["evidence_fingerprint"]
         accepted = self.run_cli(jira=changed_jira, decisions=decisions)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         group = json.loads(accepted.stdout)["groups"][0]
         self.assertEqual(len(group["entries"]), 2)
         self.assertEqual(group["decision"]["kind"], "feature")
+
+    def test_group_decision_follows_its_jira_evidence_only(self) -> None:
+        decisions = self.decision_record()
+        jira = copy.deepcopy(self.jira)
+        jira["issues"][2]["status"] = "New"
+        unaffected = self.run_cli(jira=jira, decisions=decisions)
+        self.assertEqual(unaffected.returncode, 0, unaffected.stderr)
+        jira["issues"][1].update(issue_type="Bug", summary="Reclassified Jira issue")
+        rejected = self.run_cli(jira=jira, decisions=decisions)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+        self.assertIn("evidence changed", rejected.stderr)
+
+    def test_markdown_uses_author_notes_without_jira_and_groups_features_with_jira(self) -> None:
+        audit = copy.deepcopy(self.audit_data)
+        audit["included"][0]["pr"] = 101
+        audit["included"][1]["pr"] = 202
+        audit["audit_fingerprint"] = generate.audit_fingerprint(audit)
+        jira = copy.deepcopy(self.jira)
+        jira["issues"][1]["summary"] = "Add the network API"
+        notes = self.write("notes.json", {"github_repo": "osac-project/osac", "prs": {
+            "202": {"kind": "fix", "title": "Restore VM status"},
+        }})
+        args = ("--format", "markdown", "--pr-notes", str(notes))
+        without = self.run_cli(audit, with_jira=False, extra=args)
+        self.assertEqual(without.returncode, 0, without.stderr)
+        self.assertIn("## Features (0)", without.stdout)
+        self.assertIn("## Fixes (1)", without.stdout)
+        self.assertIn("Restore VM status ([#202]", without.stdout)
+        self.assertIn("## Needs review (1)", without.stdout)
+        self.assertNotIn("atlassian.net", without.stdout)
+        with_jira = self.run_cli(audit, jira, extra=args)
+        self.assertEqual(with_jira.returncode, 0, with_jira.stderr)
+        self.assertIn("## Features (1)", with_jira.stdout)
+        self.assertIn("Add the network API ([OSAC-10]", with_jira.stdout)
+        self.assertIn("## Needs review (0)", with_jira.stdout)
+        jira["issues"][2]["issue_type"] = "Feature"
+        conflicting = self.run_cli(audit, jira, extra=args)
+        self.assertIn("Author release note and Jira issue type disagree", conflicting.stdout)
+
+    def test_feature_heading_keeps_related_changes_and_marks_only_the_uncertain_item(self) -> None:
+        audit = copy.deepcopy(self.audit_data)
+        audit["included"][0]["pr"] = 101
+        audit["included"][1].update(pr=202, review="Overlapping edits need impact review")
+        audit["included"].append({
+            "entry_id": "commit:" + "3" * 40, "title": "Independent work", "pr": 303,
+            "issue_keys": ["OSAC-3"], "surviving_paths": ["proto/independent.proto"],
+        })
+        audit["audit_fingerprint"] = generate.audit_fingerprint(audit)
+        jira = copy.deepcopy(self.jira)
+        jira["issues"][1]["summary"] = "Shared display title"
+        jira["issues"][2].update(issue_type="Task", parent="OSAC-10")
+        jira["issues"].append({"key": "OSAC-3", "issue_type": "Feature", "summary": "Shared display title"})
+        result = self.run_cli(audit, jira, extra=("--format", "markdown"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("## Features (2)", result.stdout)
+        feature = result.stdout.split("### Shared display title ([OSAC-10]", 1)[1].split("\n### ", 1)[0]
+        self.assertIn("Feature code ([#101]", feature)
+        self.assertIn("Bug fix ([#202]", feature)
+        self.assertIn("**Needs review** — Overlapping edits need impact review", feature)
+        self.assertNotIn("#303", feature)
+        self.assertIn("### Shared display title ([OSAC-3]", result.stdout)
+        self.assertIn("## Needs review (0)", result.stdout)
+
+    def test_inventory_pair_and_component_comparison(self) -> None:
+        def inventory(version: str) -> dict:
+            return {"chart": "osac", "version": version, "dependencies": [
+                {"chart": "osac-operator", "version": version, "source": draft.OSAC_CHART_REGISTRY},
+            ]}
+
+        baseline = self.write("baseline.json", inventory("0.4.0"))
+        target = self.write("target.json", inventory("0.5.0-rc.1"))
+        incomplete = self.run_cli(extra=("--target-inventory", str(target)))
+        self.assertEqual(incomplete.returncode, 2)
+        self.assertIn("provide both", incomplete.stderr)
+        mismatch = self.run_cli(extra=("--baseline-inventory", str(target), "--target-inventory", str(baseline)))
+        self.assertEqual(mismatch.returncode, 2)
+        self.assertEqual(mismatch.stdout, "")
+        inventories = {"baseline": draft.read_inventory(baseline, "osac/v0.4.0"),
+                       "target": draft.read_inventory(target, "osac/v0.5.0-rc.1")}
+        entry = {"sha": "f" * 40, "surviving_paths": ["osac-operator/controller.go"]}
+        with patch.object(draft, "component_ref", side_effect=["a" * 40, "b" * 40]), \
+                patch.object(draft, "is_ancestor", side_effect=[True, False]), \
+                patch.object(draft, "net_package_paths", return_value={"osac-operator/controller.go"}):
+            evidence = draft.package_evidence(entry, inventories, self.root)
+        self.assertEqual(evidence["charts"][0]["result"], draft.TARGET_ONLY)
+        with patch.object(draft, "component_ref", side_effect=["a" * 40, "b" * 40]), \
+                patch.object(draft, "is_ancestor", side_effect=[True, False]), \
+                patch.object(draft, "net_package_paths", return_value=set()):
+            evidence = draft.package_evidence(entry, inventories, self.root)
+        self.assertIn("do not differ", evidence["charts"][0]["result"])
+        with patch.object(draft, "component_ref", side_effect=["a" * 40, "b" * 40]), \
+                patch.object(draft, "is_ancestor", side_effect=[True, True]):
+            evidence = draft.package_evidence(entry, inventories, self.root)
+        self.assertEqual(evidence["charts"][0]["result"], "source change already in baseline package")
+
+    def test_decision_rejects_updated_package_evidence_for_its_chart(self) -> None:
+        audit = copy.deepcopy(self.audit_data)
+        audit["included"][0]["surviving_paths"] = ["osac-operator/controller.go"]
+        audit["audit_fingerprint"] = generate.audit_fingerprint(audit)
+        baseline = {"chart": "osac", "version": "0.4.0", "dependencies": [
+            {"chart": "osac-operator", "version": "0.4.0", "source": draft.OSAC_CHART_REGISTRY},
+        ]}
+        target = copy.deepcopy(baseline)
+        target["version"] = target["dependencies"][0]["version"] = "0.5.0-rc.1"
+        target_path = self.write("target.json", target)
+        args = ("--baseline-inventory", str(self.write("baseline.json", baseline)),
+                "--target-inventory", str(target_path))
+        reviewed = json.loads(self.run_cli(audit, extra=args).stdout)["groups"][0]
+        decisions = self.decision_record()
+        decisions["audit_fingerprint"] = audit["audit_fingerprint"]
+        decisions["decisions"][0]["evidence_fingerprint"] = reviewed["evidence_fingerprint"]
+        unchanged = self.run_cli(audit, decisions=decisions, extra=args)
+        self.assertEqual(unchanged.returncode, 0, unchanged.stderr)
+        target["dependencies"][0]["version"] = "0.4.0"
+        self.write("target.json", target)
+        changed = self.run_cli(audit, decisions=decisions, extra=args)
+        self.assertEqual(changed.returncode, 2)
+        self.assertEqual(changed.stdout, "")
+        self.assertIn("evidence changed", changed.stderr)
 
     def test_rc1_decision_rejected_for_rc2_ga_or_changed_identity(self) -> None:
         decisions = self.decision_record()
@@ -267,6 +405,11 @@ class CurateCliTest(unittest.TestCase):
         self.assertEqual(data["jira_issue_count"], 3)
         self.assertEqual(data["jira_missing_keys"], [])
         self.assertEqual(data["groups"][0]["jira"]["summary"], "Feature title")
+        self.assertEqual(data["groups"][0]["jira"]["url"],
+                         "https://redhat.atlassian.net/browse/OSAC-10")
+        self.assertEqual(data["groups"][0]["entries"][0]["jira_refs"], [
+            {"key": "OSAC-1", "url": "https://redhat.atlassian.net/browse/OSAC-1"}
+        ])
         self.assertNotIn("decision", data["groups"][0])
 
     def test_live_jira_missing_issue_stays_reviewable(self) -> None:
@@ -287,6 +430,9 @@ class CurateCliTest(unittest.TestCase):
         data = json.loads(out.getvalue())
         self.assertEqual(data["jira_missing_keys"], ["OSAC-1"])
         self.assertEqual(data["groups"][0]["label"], "Needs review")
+        self.assertEqual(data["groups"][0]["entries"][0]["jira_refs"], [
+            {"key": "OSAC-1", "url": "https://redhat.atlassian.net/browse/OSAC-1"}
+        ])
 
     def test_live_jira_auth_failure_has_no_report_or_token_leak(self) -> None:
         def forbidden(request):

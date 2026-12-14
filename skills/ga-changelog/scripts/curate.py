@@ -17,12 +17,16 @@ from pathlib import Path
 
 # A direct CLI run should not leave an import cache in the skill checkout.
 sys.dont_write_bytecode = True
-from generate import ChangelogError, audit_fingerprint, validate_github_repo
+from draft import (
+    DraftError, checked_note, draft_rows, markdown, package_evidence, read_inventory, read_pr_notes,
+)
+from generate import ChangelogError, audit_fingerprint, fingerprint, git, resolve_commit, validate_github_repo
 
 
 KEY_RE = re.compile(r"OSAC-[1-9][0-9]*\Z")
 SHA_RE = re.compile(r"[0-9a-f]{40,64}\Z")
-JIRA_ISSUE_URL = "https://redhat.atlassian.net/rest/api/3/issue/"
+JIRA_BASE_URL = "https://redhat.atlassian.net"
+JIRA_ISSUE_URL = f"{JIRA_BASE_URL}/rest/api/3/issue/"
 MAX_JIRA_ISSUES = 500
 MAX_JIRA_RESPONSE_BYTES = 1_000_000
 
@@ -70,6 +74,8 @@ def validate_audit(audit: dict) -> None:
                 "audit_fingerprint", "included")
     if any(key not in audit for key in required):
         raise CurateError("audit is missing release identity, fingerprint, or included entries")
+    if audit.get("audit_version", 1) not in (1, 2):
+        raise CurateError("unsupported audit version; regenerate the audit")
     if audit["mode"] not in ("preview", "final"):
         raise CurateError("audit mode must be preview or final")
     if audit["provisional"] is not (audit["mode"] == "preview"):
@@ -100,6 +106,12 @@ def validate_audit(audit: dict) -> None:
                 or not isinstance(entry.get("surviving_paths"), list)
                 or any(not isinstance(path, str) for path in entry["surviving_paths"])):
             raise CurateError(f"audit entry {entry['entry_id']} needs a title and surviving paths")
+        if "sha" in entry and (not isinstance(entry["sha"], str) or not SHA_RE.fullmatch(entry["sha"])):
+            raise CurateError(f"audit entry {entry['entry_id']} has an invalid source commit")
+        if not isinstance(entry.get("release_notes", []), list):
+            raise CurateError(f"audit entry {entry['entry_id']} has invalid release notes")
+        if "review" in entry and not isinstance(entry["review"], str):
+            raise CurateError(f"audit entry {entry['entry_id']} has an invalid review reason")
 
 
 def snapshot_issues(snapshot: dict) -> dict[str, dict]:
@@ -220,7 +232,7 @@ def fetch_live_snapshot(audit: dict) -> dict:
     return {"issues": list(issues.values()), "missing_issues": sorted(missing)}
 
 
-def group_key(key: str, issues: dict[str, dict]) -> tuple[str | None, str]:
+def group_key(key: str, issues: dict[str, dict], issue_evidence: dict) -> tuple[str | None, str]:
     seen: set[str] = set()
     current = key
     while True:
@@ -228,6 +240,15 @@ def group_key(key: str, issues: dict[str, dict]) -> tuple[str | None, str]:
             return None, f"cyclic Jira ancestry at {current}"
         seen.add(current)
         issue = issues.get(current)
+        issue_evidence[current] = {
+            "type": issue_type(issue),
+            "summary": issue.get("summary"),
+            "status": issue.get("status"),
+            "fix_versions": issue.get("fixVersions", issue.get("fix_versions")),
+            "annotations": issue.get("annotations"),
+            "links": {name: key_of(issue[name]) for name in ("parent", "feature", "feature_key")
+                      if issue.get(name) is not None},
+        } if issue else None
         if issue is None:
             return None, f"missing Jira issue {current}"
         kind = issue_type(issue).lower()
@@ -249,22 +270,29 @@ def group_key(key: str, issues: dict[str, dict]) -> tuple[str | None, str]:
                 return None, f"invalid parent link for {current}"
             current = parent
             continue
+        if issue_type(issues[key]).lower() == "bug":
+            return key, "standalone Bug candidate"
         if kind == "bug":
             return current, "standalone Bug candidate"
         return None, f"no Feature ancestor for {current}"
 
 
-def group_audit(audit: dict, issues: dict[str, dict]) -> list[dict]:
+def group_audit(audit: dict, issues: dict[str, dict] | None, pr_notes: dict[int, dict],
+                inventories: dict | None, repo: Path | None) -> list[dict]:
     groups: dict[str, dict] = {}
     github_repo = audit.get("github_repo", "osac-project/osac")
     for entry in audit["included"]:
         links = entry.get("issue_keys", [])
         if not isinstance(links, list) or any(not key_of(key) for key in links):
             raise CurateError(f"invalid Jira links in audit entry {entry['entry_id']}")
-        resolved = [group_key(key, issues) for key in sorted(set(links))]
+        keys = sorted(set(links))
+        issue_evidence = {}
+        resolved = [group_key(key, issues, issue_evidence) for key in keys] if issues is not None else []
         roots = {root for root, _ in resolved if root}
         problems = [reason for root, reason in resolved if root is None]
-        if not links:
+        if issues is None:
+            problems.append("No author classification and Jira enrichment omitted")
+        elif not links:
             problems.append("no Jira link")
         if len(roots) > 1:
             problems.append("conflicting Jira links: " + ", ".join(sorted(roots)))
@@ -281,7 +309,8 @@ def group_audit(audit: dict, issues: dict[str, dict]) -> list[dict]:
             issue = issues[root]
         group = groups.setdefault(group_id, {
             "group_id": group_id, "label": label, "reason": reason,
-            "jira": ({"key": label, "issue_type": issue_type(issue),
+            "jira": ({"key": label, "url": f"{JIRA_BASE_URL}/browse/{label}",
+                      "issue_type": issue_type(issue),
                       "summary": issue.get("summary"),
                       "status": issue.get("status"),
                       "fixVersions": issue.get("fixVersions", issue.get("fix_versions")),
@@ -296,13 +325,31 @@ def group_audit(audit: dict, issues: dict[str, dict]) -> list[dict]:
         if pr is not None and not any(item["number"] == pr for item in group["prs"]):
             group["prs"].append({"number": pr,
                                  "url": f"https://github.com/{github_repo}/pull/{pr}"})
-        group["entries"].append({"entry_id": entry["entry_id"],
-                                 "title": entry["title"],
-                                 "pr": pr,
-                                 "paths": entry["surviving_paths"],
-                                 "review": entry.get("review")})
+        notes = [checked_note(note) for note in entry.get("release_notes", [])]
+        if pr in pr_notes:
+            notes.append(pr_notes[pr])
+        candidate = {
+            "entry_id": entry["entry_id"],
+            "title": entry["title"],
+            "sha": entry.get("sha"),
+            "pr": pr,
+            "jira_refs": [{"key": key, "url": f"{JIRA_BASE_URL}/browse/{key}"} for key in keys],
+            "paths": entry["surviving_paths"],
+            "review": entry.get("review"),
+            "author_notes": notes,
+            "blocked_jira": any("conflicting" in problem or "cyclic" in problem for problem in problems),
+            "package": package_evidence(entry, inventories, repo),
+        }
+        candidate["evidence_fingerprint"] = fingerprint({
+            "candidate": candidate, "jira_group": group["jira"], "jira_context": issue_evidence,
+        })
+        group["entries"].append(candidate)
     for group in groups.values():
         group["prs"].sort(key=lambda item: item["number"])
+        group["evidence_fingerprint"] = fingerprint({
+            "id": group["group_id"],
+            "entries": sorted(entry["evidence_fingerprint"] for entry in group["entries"]),
+        })
     return sorted(groups.values(), key=lambda group: group["group_id"])
 
 
@@ -323,12 +370,17 @@ def apply_decisions(audit: dict, groups: list[dict], decisions: dict) -> None:
     targets.update((entry["entry_id"], entry)
                    for group in groups for entry in group["entries"])
     used: set[str] = set()
+    group_members = {entry["entry_id"]: group["group_id"]
+                     for group in groups for entry in group["entries"]}
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get("id"), str):
             raise CurateError("each decision needs a group or entry ID")
         target = row["id"]
         if target not in targets or target in used:
             raise CurateError(f"unknown or duplicate decision ID {target}")
+        if (group_members.get(target) in used or target in group_targets and
+                any(entry["entry_id"] in used for entry in group_targets[target]["entries"])):
+            raise CurateError(f"decision {target} overlaps a group or entry decision")
         used.add(target)
         if target in group_targets:
             member_ids = row.get("entry_ids")
@@ -340,6 +392,8 @@ def apply_decisions(audit: dict, groups: list[dict], decisions: dict) -> None:
                 raise CurateError(
                     f"decision {target} entry_ids do not match this Jira grouping"
                 )
+        if row.get("evidence_fingerprint") != targets[target]["evidence_fingerprint"]:
+            raise CurateError(f"decision {target} evidence changed or fingerprint is missing; review it again")
         if row.get("kind") not in ("feature", "fix", "needs_review", "exclude"):
             raise CurateError(f"decision {target} needs a valid kind")
         if row["kind"] in ("feature", "fix") and not (
@@ -352,30 +406,61 @@ def apply_decisions(audit: dict, groups: list[dict], decisions: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", type=Path, required=True)
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group()
     source.add_argument("--jira", type=Path, help="local Jira snapshot")
     source.add_argument("--jira-live", action="store_true",
                         help="read referenced issues from Jira using JIRA_EMAIL and JIRA_API_TOKEN")
     parser.add_argument("--decisions", type=Path, help="explicit reviewer-authored decisions for this exact audit")
+    parser.add_argument("--pr-notes", type=Path, help="saved author release notes keyed by PR")
+    parser.add_argument("--baseline-inventory", type=Path, help="published previous GA umbrella-dependencies.json")
+    parser.add_argument("--target-inventory", type=Path, help="published target umbrella-dependencies.json")
+    parser.add_argument("--repo", type=Path, help="local OSAC checkout for component source comparisons")
+    parser.add_argument("--format", choices=("json", "markdown"), default="json")
     args = parser.parse_args(argv)
     try:
         audit = read_json(args.audit)
         validate_audit(audit)
-        snapshot = fetch_live_snapshot(audit) if args.jira_live else read_json(args.jira)
-        issues = snapshot_issues(snapshot)
-        groups = group_audit(audit, issues)
+        if bool(args.baseline_inventory) != bool(args.target_inventory):
+            raise CurateError("provide both --baseline-inventory and --target-inventory")
+        inventories = None
+        if args.baseline_inventory:
+            inventories = {
+                "baseline": read_inventory(args.baseline_inventory, audit["previous"]),
+                "target": read_inventory(args.target_inventory, audit["current"]),
+            }
+        if args.repo:
+            if not inventories:
+                raise CurateError("--repo requires both package inventories")
+            if git(args.repo, "rev-parse", "--is-shallow-repository") == "true":
+                raise CurateError("package source comparisons require a full local checkout")
+            for tag_field in ("previous", "current"):
+                if resolve_commit(args.repo, audit[tag_field]) != audit[tag_field + "_sha"]:
+                    raise CurateError(f"local {audit[tag_field]} does not match the audit commit")
+        snapshot = fetch_live_snapshot(audit) if args.jira_live else read_json(args.jira) if args.jira else None
+        issues = snapshot_issues(snapshot) if snapshot is not None else None
+        github_repo = audit.get("github_repo", "osac-project/osac")
+        pr_notes = read_pr_notes(read_json(args.pr_notes), github_repo) if args.pr_notes else {}
+        groups = group_audit(audit, issues, pr_notes, inventories, args.repo)
         if args.decisions:
             apply_decisions(audit, groups, read_json(args.decisions))
-        print(json.dumps({"mode": audit["mode"], "provisional": audit["provisional"],
+        direct_keys = {ref["key"] for group in groups for entry in group["entries"] for ref in entry["jira_refs"]}
+        report = {"mode": audit["mode"], "provisional": audit["provisional"],
                           "previous": audit["previous"], "current": audit["current"],
                           "audit_fingerprint": audit["audit_fingerprint"],
-                          "jira_source": "live" if args.jira_live else "snapshot",
-                          "jira_issue_count": len(issues),
-                          "jira_missing_keys": snapshot.get("missing_issues", []),
+                          "jira_source": "live" if args.jira_live else "snapshot" if args.jira else "none",
+                          "jira_issue_count": len(issues or {}),
+                          "jira_missing_keys": (snapshot or {}).get("missing_issues", []),
+                          "jira_coverage": {"referenced": len(direct_keys),
+                                            "found": len(direct_keys & (issues or {}).keys())},
+                          "included_count": len(audit["included"]),
+                          "excluded_count": len(audit.get("excluded", [])),
+                          "package_inventories": inventories,
                           "review_status": "review candidates; no automatic approval",
-                          "groups": groups}, indent=2))
+                          "groups": groups}
+        report["draft_counts"] = {kind: len(rows) for kind, rows in draft_rows(groups).items()}
+        print(markdown(report, github_repo) if args.format == "markdown" else json.dumps(report, indent=2))
         return 0
-    except (CurateError, KeyError, TypeError) as exc:
+    except (CurateError, DraftError, ChangelogError, OSError, KeyError, TypeError) as exc:
         print(f"ga-changelog curate: {exc}", file=sys.stderr)
         return 2
 

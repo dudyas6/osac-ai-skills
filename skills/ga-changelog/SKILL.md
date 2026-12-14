@@ -2,9 +2,9 @@
 name: ga-changelog
 description: >-
   Draft OSAC GA changes or provisional cumulative RC previews from exact local
-  release tags, with optional offline or live Jira grouping for human review.
+  release tags, with optional Jira and package evidence for release-note review.
 metadata:
-  version: "3.0.0"
+  version: "4.2.0"
 ---
 
 # OSAC release change drafts
@@ -71,7 +71,8 @@ when another edit in the same file survives.
 One filter applies in both modes and RC1 reconciliation: exclude **confirmed**
 CI-only, documentation-only, internal tooling, dependency-only, and release
 stamp-only edits. Paths under known CI, docs, test, tooling, and dependency
-locations provide evidence; known version fields and image pins require a
+locations provide evidence; agent guidance files such as `AGENTS.md` are internal.
+Known version fields and image pins require a
 content-level check. `package.json` dependency fields are compared as
 type-preserving JSON;
 startup scripts and other manifest edits remain review candidates. A commit
@@ -90,7 +91,9 @@ JSON has `audit_version`, `repository`, `github_repo`, `mode`, `provisional`, `r
 `title`, `paths`, `surviving_paths`, `issue_keys`, and `area`; attributed entries
 may have `pr`, and uncertain ones may have `review` or `unattributed`. Excluded
 entries carry `reason`. The fingerprint is SHA-256 over canonical JSON of the
-audit without the `audit_fingerprint` field. A preview sets `provisional: true`
+audit without `audit_fingerprint` or the local `repository` path in audit schema
+version 2. The path stays visible as diagnostic metadata. Existing v1 audits
+remain readable; regenerate them for portable fingerprints. A preview sets `provisional: true`
 and says so in Markdown, including when there are zero included entries. A GA
 report is a **review draft**, not approved notes or proof of package contents.
 
@@ -106,59 +109,81 @@ impact. GA entries with added paths receive `rc1_review` as a **possible late
 addition**; shared changed paths receive a **possible impact change** flag.
 Paths do not establish feature identity. No direct RC1-to-GA report is produced.
 
-## Optional Jira curation
+## Release-note draft
 
-[curate.py](scripts/curate.py) groups the JSON audit using either a supplied
-local Jira snapshot or an explicit live, read-only Jira lookup. The generator
-remains entirely offline. Neither curation source approves a Feature or Fix.
-Keep snapshots, decisions, and generated reports outside the skill package; do
-not commit Jira exports or publish drafts from this workflow.
+Run [curate.py](scripts/curate.py) on the JSON audit. Its [draft renderer](scripts/draft.py)
+builds **Features**, **Fixes**, and **Needs review**. JSON is the default and
+retains the review evidence. Markdown is a concise list of titles with Jira
+and PR links; it omits package, audit, and review annotations. Leading bracket
+labels such as `[Internal]` and `[Stabilization]` are removed from displayed
+titles. The same command works without Jira and can optionally use a snapshot
+or make read-only Jira calls.
 
 ```sh
+# With published package evidence and no Jira calls.
 python3 skills/ga-changelog/scripts/curate.py \
-  --audit /tmp/osac-ga-audit.json --jira /tmp/osac-jira-snapshot.json
+  --audit /tmp/osac-ga-audit.json --format markdown \
+  --baseline-inventory /tmp/baseline/umbrella-dependencies.json \
+  --target-inventory /tmp/target/umbrella-dependencies.json \
+  --repo /path/to/osac
 
-# Opt in to live Jira reads instead of --jira. Supply credentials through the
-# environment, for example using your secret manager; do not put the token in
-# a command argument or the audit file.
-export JIRA_EMAIL="you@example.com"
+# With Jira enrichment. The package options above can also be supplied here.
 python3 skills/ga-changelog/scripts/curate.py \
-  --audit /tmp/osac-ga-audit.json --jira-live
-
-# Only after a human writes a decision record bound to this exact audit:
-python3 skills/ga-changelog/scripts/curate.py \
-  --audit /tmp/osac-ga-audit.json --jira /tmp/osac-jira-snapshot.json \
-  --decisions /tmp/osac-review-decisions.json
+  --audit /tmp/osac-ga-audit.json --jira /tmp/osac-jira-snapshot.json --format markdown
 ```
 
-The snapshot schema is `{"issues": [{"key": "OSAC-1", "issue_type":
-"Task", "parent": "OSAC-10", "status": "Done", "fixVersions": ["0.5"],
-"annotations": "..."}, {"key": "OSAC-10", "issue_type": "Feature"}]}`.
-`issues` may instead be a key-to-issue object. `feature` or `feature_key` can
-name an explicit Feature link. Missing, conflicting, or cyclic links remain in
-Needs review. Status, type, fixVersion, and annotations are context only.
-Live mode reads referenced issue keys and their parent chain from
-`redhat.atlassian.net` using `JIRA_EMAIL` and `JIRA_API_TOKEN` from the
-environment. It does not prompt or write a snapshot. Jira 404s, including
-issues hidden from the account, stay in Needs review. Missing credentials,
-authentication or permission failures, malformed responses, and network errors
-produce stderr and no partial report. `--jira` and `--jira-live` are mutually
-exclusive. Curation JSON records `jira_source`, `jira_issue_count`, and
-`jira_missing_keys`; live issue summary, type, status, and fixVersions are
-review context only. Each Jira group lists unique PR links from its audit
-entries in `groups[].prs` (`number`, `url`), and each entry keeps its `pr`
-number. These links come from local commit attribution, not a Jira PR search.
+Use the `umbrella-dependencies.json` assets from both exact OSAC releases.
+Verify the copied assets against their published checksums. The JSON report
+records both input SHA-256 digests and rejects inventories with mismatched
+release versions. With `--repo`, it checks the platform tags against the
+audit, then looks for the source commit in the locally available component
+tags selected by each inventory. Unmapped paths, unavailable tags, unchanged
+package versions, and uncertain attribution remain in the JSON review data.
+This comparison provides package and Git evidence. Runtime behavior and
+default enablement require separate review.
 
-A decision record must be reviewer-authored and contain `reviewer`, `mode`,
+The preferred author signal is a commit trailer such as
+`Release-Note: Feature | Add the VM console` or
+`Release-Note: Fix | Restore VM status`. To supply explicit PR author wording
+offline, use `--pr-notes` with
+`{"github_repo":"osac-project/osac","prs":{"123":{"kind":"fix","title":"Restore VM status"}}}`.
+The curator uses the Jira title as the heading for each identified group and
+lists related PRs and Jira issues underneath. Jira keys determine group
+membership so identical titles on separate issues remain separate. Leading
+bracket labels are removed for display. The Features count includes all
+identified Feature groups, including groups with changes awaiting review; the
+review reasons remain in JSON. Unresolved groups and unclassified changes go
+to Needs review. For a single entry with matching target-only package source
+evidence, an explicit subject such as `Fix ...` or `Support ...` can suggest a
+category. Reviewer decisions are explicit.
+
+The Jira snapshot takes an `issues` array or a key-to-issue object. Each row
+supports `key`, `issue_type`, `summary`, `parent`, `status`, `fixVersions`, and
+`annotations`. An explicit Feature link can use `feature` or `feature_key`.
+When combining snapshots, preserve a recorded parent or Feature link if the
+newer record omits that field. Follow the newer value when a snapshot records
+an explicit change to the link. Include the linked Jira records so the
+curator can follow the hierarchy.
+Live mode uses `--jira-live` and reads referenced issues and their parents from
+`redhat.atlassian.net` using `JIRA_EMAIL` and `JIRA_API_TOKEN` from the environment.
+It treats Jira 404s as missing. Authentication, malformed responses, and
+connectivity failures emit stderr and no report. Live mode and `--jira` are
+mutually exclusive. JSON reports direct Jira lookup coverage. Markdown shows
+resolved group and individual Jira links without lookup counts or evidence
+annotations.
+
+Keep Jira snapshots, decisions, and draft outputs outside the skill package.
+Reviewers can pass a `--decisions` JSON record with `reviewer`, `mode`,
 `previous`, `previous_sha`, `current`, `current_sha`, `audit_fingerprint`, and
-`decisions`. Each decision has a unique `id` equal to an emitted `group_id` or
-`entry_id`, a `kind` of `feature`, `fix`, `needs_review`, or `exclude`, and a
-reviewer-written `title` for Feature/Fix. Any identity or fingerprint mismatch,
-unknown ID, or duplicate ID fails with empty stdout. A group decision also
-needs `entry_ids` containing every entry ID in that reviewed group; changed
-Jira grouping rejects the decision even when the release audit is unchanged.
-An RC1 decision therefore cannot carry to RC2 or GA, even if its issue, path,
-or commit survives.
+`decisions`. Copy each group's or entry's `id` (its `group_id` or `entry_id`)
+and `evidence_fingerprint` from the current curation JSON. For a group copy its
+`entry_ids` as well. Each row needs `kind` (`feature`, `fix`, `needs_review`,
+or `exclude`). Supply a reviewer-written `title` for Feature or Fix. Evidence
+binds each decision to its own notes, Jira context, and package evidence. Old
+decision records without an evidence fingerprint need review before reuse.
+Changed relevant evidence, changed membership, overlapping or duplicate
+decisions, and release mismatches fail with empty stdout. Preview decisions
+never carry forward to another release. Both CLIs write results to stdout.
 
 Run the CLI tests in [test_generate.py](scripts/test_generate.py),
 [test_curate.py](scripts/test_curate.py) from the repository root:
